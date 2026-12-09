@@ -1,12 +1,12 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "rustc_fast_jit_abi.h"
 #include "rustc_fast_lazy_jit_abi.h"
 
 #include <dlfcn.h>
-#include <elf.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <link.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +16,39 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#else
+#include <elf.h>
+#include <link.h>
+#endif
+
+static int get_self_exe_path(char *out, size_t cap) {
+#ifdef __APPLE__
+    char raw[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        return 0;
+    }
+    char resolved[PATH_MAX];
+    const char *src = realpath(raw, resolved) ? resolved : raw;
+    size_t len = strlen(src);
+    if (len == 0 || len + 1 > cap) return 0;
+    memcpy(out, src, len + 1);
+    return 1;
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0 || (size_t)n + 1 > cap) {
+        return 0;
+    }
+    out[n] = '\0';
+    return 1;
+#endif
+}
+
+#ifndef __APPLE__
 /* Tier-0 TPDE frames are unoptimized (no LLVM StackColoring), so threads requesting
  * tiny explicit stacks (e.g. 512 KiB sized for -O3) can overflow in Tier-0.
  * Linux demand-pages stacks so a 4 MiB virtual floor costs 0 extra physical RAM. */
@@ -30,6 +63,7 @@ int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize) {
     }
     return real_fn(attr, stacksize);
 }
+#endif
 
 void *__rustc_lazy_jit_host_dlsym(const char *name) {
     if (!name) return NULL;
@@ -37,7 +71,7 @@ void *__rustc_lazy_jit_host_dlsym(const char *name) {
 }
 
 /* ============================================================================
- * Native <exe>.jit.so warm-cache runtime hooks (ZERO libLLVM.so / LLJIT!)
+ * Native <exe>.jit.{so,dylib} warm-cache runtime hooks (ZERO libLLVM / LLJIT!)
  * ============================================================================ */
 
 void *__rustc_jit_compile_fn(RustcJitFnDesc *desc) {
@@ -74,6 +108,21 @@ static pthread_mutex_t g_so_miss_mu = PTHREAD_MUTEX_INITIALIZER;
 static RustcLazyJitResolveSoMissFn g_so_resolve_miss_fn = NULL;
 static char g_saved_rt_path[PATH_MAX] = {0};
 
+#ifdef __APPLE__
+static void macos_shutdown_active_atexit(void) {
+    __atomic_store_n(&g_so_exiting, 1, __ATOMIC_RELEASE);
+    if (g_saved_rt_path[0]) {
+        void *rt_h = dlopen(g_saved_rt_path, RTLD_LAZY | RTLD_NOLOAD);
+        if (rt_h) {
+            RustcLazyJitShutdownActiveFn shut =
+                (RustcLazyJitShutdownActiveFn)dlsym(rt_h, "rustc_lazy_jit_rt_shutdown_active");
+            if (shut) {
+                shut();
+            }
+        }
+    }
+}
+#else
 /* Intercept exit() so binaries calling std::process::exit() (e.g. comrak)
  * join Tier-1 worker threads and persist .jit.cache/.jit.so BEFORE glibc
  * tears down lazily-registered libLLVM.so ManagedStatic atexit destructors! */
@@ -103,6 +152,7 @@ void exit(int status) {
     real_exit(status);
     __builtin_unreachable();
 }
+#endif
 
 static void preload_libllvm_global(const char *driver_path);
 
@@ -208,16 +258,91 @@ __asm__(
     "  ret\n"
     ".size __rustc_lazy_jit_so_lazy_trampoline, .-__rustc_lazy_jit_so_lazy_trampoline\n"
 );
+#elif defined(__aarch64__)
+#ifdef __APPLE__
+__asm__(
+    ".text\n"
+    ".globl ___rustc_lazy_jit_so_lazy_trampoline\n"
+    ".p2align 4\n"
+    "___rustc_lazy_jit_so_lazy_trampoline:\n"
+    "  sub sp, sp, #272\n"
+    "  stp x29, x30, [sp, #0]\n"
+    "  mov x29, sp\n"
+    "  stp x0,  x1,  [sp, #16]\n"
+    "  stp x2,  x3,  [sp, #32]\n"
+    "  stp x4,  x5,  [sp, #48]\n"
+    "  stp x6,  x7,  [sp, #64]\n"
+    "  stp x8,  x9,  [sp, #80]\n"
+    "  stp x10, x11, [sp, #96]\n"
+    "  stp x12, x13, [sp, #112]\n"
+    "  stp x14, x15, [sp, #128]\n"
+    "  stp q0,  q1,  [sp, #144]\n"
+    "  stp q2,  q3,  [sp, #176]\n"
+    "  stp q4,  q5,  [sp, #208]\n"
+    "  stp q6,  q7,  [sp, #240]\n"
+    "  mov x0, x16\n"
+    "  bl ___rustc_lazy_jit_so_on_lazy_miss\n"
+    "  mov x16, x0\n"
+    "  ldp q6,  q7,  [sp, #240]\n"
+    "  ldp q4,  q5,  [sp, #208]\n"
+    "  ldp q2,  q3,  [sp, #176]\n"
+    "  ldp q0,  q1,  [sp, #144]\n"
+    "  ldp x14, x15, [sp, #128]\n"
+    "  ldp x12, x13, [sp, #112]\n"
+    "  ldp x10, x11, [sp, #96]\n"
+    "  ldp x8,  x9,  [sp, #80]\n"
+    "  ldp x6,  x7,  [sp, #64]\n"
+    "  ldp x4,  x5,  [sp, #48]\n"
+    "  ldp x2,  x3,  [sp, #32]\n"
+    "  ldp x0,  x1,  [sp, #16]\n"
+    "  ldp x29, x30, [sp, #0]\n"
+    "  add sp, sp, #272\n"
+    "  br x16\n"
+);
+#else
+__asm__(
+    ".text\n"
+    ".globl __rustc_lazy_jit_so_lazy_trampoline\n"
+    ".type __rustc_lazy_jit_so_lazy_trampoline, @function\n"
+    ".p2align 4\n"
+    "__rustc_lazy_jit_so_lazy_trampoline:\n"
+    "  sub sp, sp, #272\n"
+    "  stp x29, x30, [sp, #0]\n"
+    "  mov x29, sp\n"
+    "  stp x0,  x1,  [sp, #16]\n"
+    "  stp x2,  x3,  [sp, #32]\n"
+    "  stp x4,  x5,  [sp, #48]\n"
+    "  stp x6,  x7,  [sp, #64]\n"
+    "  stp x8,  x9,  [sp, #80]\n"
+    "  stp x10, x11, [sp, #96]\n"
+    "  stp x12, x13, [sp, #112]\n"
+    "  stp x14, x15, [sp, #128]\n"
+    "  stp q0,  q1,  [sp, #144]\n"
+    "  stp q2,  q3,  [sp, #176]\n"
+    "  stp q4,  q5,  [sp, #208]\n"
+    "  stp q6,  q7,  [sp, #240]\n"
+    "  mov x0, x16\n"
+    "  bl __rustc_lazy_jit_so_on_lazy_miss\n"
+    "  mov x16, x0\n"
+    "  ldp q6,  q7,  [sp, #240]\n"
+    "  ldp q4,  q5,  [sp, #208]\n"
+    "  ldp q2,  q3,  [sp, #176]\n"
+    "  ldp q0,  q1,  [sp, #144]\n"
+    "  ldp x14, x15, [sp, #128]\n"
+    "  ldp x12, x13, [sp, #112]\n"
+    "  ldp x10, x11, [sp, #96]\n"
+    "  ldp x8,  x9,  [sp, #80]\n"
+    "  ldp x6,  x7,  [sp, #64]\n"
+    "  ldp x4,  x5,  [sp, #48]\n"
+    "  ldp x2,  x3,  [sp, #32]\n"
+    "  ldp x0,  x1,  [sp, #16]\n"
+    "  ldp x29, x30, [sp, #0]\n"
+    "  add sp, sp, #272\n"
+    "  br x16\n"
+    ".size __rustc_lazy_jit_so_lazy_trampoline, .-__rustc_lazy_jit_so_lazy_trampoline\n"
+);
 #endif
-
-static int find_exe_base_cb(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
-        *(uintptr_t *)data = (uintptr_t)info->dlpi_addr;
-        return 1;
-    }
-    return 0;
-}
+#endif
 
 static uint64_t fnv1a_str(const char *s) {
     uint64_t h = 14695981039346656037ULL;
@@ -226,6 +351,100 @@ static uint64_t fnv1a_str(const char *s) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+#ifdef __APPLE__
+/* Pure-C Mach-O LC_SYMTAB resolver for hidden host exe symbols on macOS. */
+static int resolve_so_exe_got(uint64_t count, void **got, const char **names) {
+    if (count == 0) return 1;
+    if (!got || !names) return 0;
+
+    char exe_path[PATH_MAX];
+    if (!get_self_exe_path(exe_path, sizeof(exe_path))) return 0;
+
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    int fd = open(exe_path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return 0;
+    }
+    size_t fsz = (size_t)st.st_size;
+    const uint8_t *base = (const uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return 0;
+
+    size_t cap = 16;
+    while (cap < count * 2) cap <<= 1;
+    size_t mask = cap - 1;
+    int64_t *ht = (int64_t *)malloc(cap * sizeof(int64_t));
+    if (!ht) {
+        munmap((void *)base, fsz);
+        return 0;
+    }
+    for (size_t i = 0; i < cap; ++i) ht[i] = -1;
+    for (uint64_t i = 0; i < count; ++i) {
+        got[i] = NULL;
+        size_t pos = (size_t)(fnv1a_str(names[i]) & mask);
+        while (ht[pos] != -1) pos = (pos + 1) & mask;
+        ht[pos] = (int64_t)i;
+    }
+
+    uint64_t remaining = count;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)base;
+    if (mh->magic == MH_MAGIC_64) {
+        size_t off = sizeof(struct mach_header_64);
+        for (uint32_t ci = 0; ci < mh->ncmds && remaining > 0; ++ci) {
+            if (off + sizeof(struct load_command) > fsz) break;
+            const struct load_command *lc = (const struct load_command *)(base + off);
+            if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > fsz) break;
+            if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) {
+                const struct symtab_command *sc = (const struct symtab_command *)lc;
+                if ((size_t)sc->symoff + (size_t)sc->nsyms * sizeof(struct nlist_64) <= fsz &&
+                    (size_t)sc->stroff + (size_t)sc->strsize <= fsz) {
+                    const struct nlist_64 *syms = (const struct nlist_64 *)(base + sc->symoff);
+                    const char *strtab = (const char *)(base + sc->stroff);
+                    for (uint32_t k = 0; k < sc->nsyms && remaining > 0; ++k) {
+                        uint8_t stype = syms[k].n_type & N_TYPE;
+                        if ((syms[k].n_type & N_STAB) != 0) continue;
+                        if (stype != N_SECT || syms[k].n_value == 0) continue;
+                        uint32_t strx = syms[k].n_un.n_strx;
+                        if (strx == 0 || strx >= sc->strsize) continue;
+                        const char *sn = strtab + strx;
+                        if (sn[0] == '_') sn++;
+                        size_t pos = (size_t)(fnv1a_str(sn) & mask);
+                        while (ht[pos] != -1) {
+                            int64_t idx = ht[pos];
+                            if (strcmp(names[idx], sn) == 0) {
+                                if (!got[idx]) {
+                                    uintptr_t addr = (uintptr_t)((intptr_t)syms[k].n_value + slide);
+                                    got[idx] = (void *)addr;
+                                    --remaining;
+                                }
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                    }
+                }
+            }
+            off += lc->cmdsize;
+        }
+    }
+
+    free(ht);
+    munmap((void *)base, fsz);
+    return remaining == 0;
+}
+#else
+static int find_exe_base_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
+        *(uintptr_t *)data = (uintptr_t)info->dlpi_addr;
+        return 1;
+    }
+    return 0;
 }
 
 /* Pure-C <elf.h> /proc/self/exe .symtab resolver for hidden host exe symbols
@@ -249,7 +468,6 @@ static int resolve_so_exe_got(uint64_t count, void **got, const char **names) {
     close(fd);
     if (base == MAP_FAILED) return 0;
 
-    /* Build a small open-addressed lookup table over the requested names. */
     size_t cap = 16;
     while (cap < count * 2) cap <<= 1;
     size_t mask = cap - 1;
@@ -311,6 +529,7 @@ static int resolve_so_exe_got(uint64_t count, void **got, const char **names) {
     munmap((void *)base, fsz);
     return remaining == 0;
 }
+#endif
 
 static double now_ms(void) {
     struct timespec ts;
@@ -340,13 +559,23 @@ static int try_run_native_so(const char *cache_path,
 
     char so_path[PATH_MAX];
     char meta_path[PATH_MAX];
-    if (snprintf(so_path, sizeof(so_path), "%s.jit.so", base_path) >= (int)sizeof(so_path) ||
-        snprintf(meta_path, sizeof(meta_path), "%s.jit.so.meta", base_path) >= (int)sizeof(meta_path)) {
+#ifdef __APPLE__
+    const char *so_ext = ".jit.dylib";
+    const char *meta_ext = ".jit.dylib.meta";
+#else
+    const char *so_ext = ".jit.so";
+    const char *meta_ext = ".jit.so.meta";
+#endif
+    if (snprintf(so_path, sizeof(so_path), "%s%s", base_path, so_ext) >= (int)sizeof(so_path) ||
+        snprintf(meta_path, sizeof(meta_path), "%s%s", base_path, meta_ext) >= (int)sizeof(meta_path)) {
         return 0;
     }
 
+    char exe_path[PATH_MAX];
+    if (!get_self_exe_path(exe_path, sizeof(exe_path))) return 0;
+
     struct stat exe_st, so_st;
-    if (stat("/proc/self/exe", &exe_st) != 0 || stat(so_path, &so_st) != 0 || so_st.st_size < 64) {
+    if (stat(exe_path, &exe_st) != 0 || stat(so_path, &so_st) != 0 || so_st.st_size < 64) {
         return 0;
     }
 
@@ -368,9 +597,11 @@ static int try_run_native_so(const char *cache_path,
     int stats = (getenv("RUSTC_FAST_LAZY_JIT_STATS") && getenv("RUSTC_FAST_LAZY_JIT_STATS")[0] == '1');
     double t0 = stats ? now_ms() : 0.0;
 
+#ifndef __APPLE__
     /* Ensure libm (round, floor, sin, etc.) is globally available for <exe>.jit.so
      * even though libLLVM.so is NOT loaded on the fast native .so path. */
     dlopen("libm.so.6", RTLD_LAZY | RTLD_GLOBAL);
+#endif
 
     void *so_h = dlopen(so_path, RTLD_LAZY | RTLD_LOCAL);
     if (!so_h) {
@@ -434,9 +665,6 @@ static int try_run_native_so(const char *cache_path,
                 __atomic_load_n(&g_so_lazy_misses, __ATOMIC_RELAXED));
     }
 
-    /* If a detached background thread is currently inside librustc_driver.so resolving
-     * a lazy miss while main() already finished cleanly, flush stdio and _exit() so
-     * glibc atexit teardown doesn't race with the background compiler thread! */
     if (__atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0) {
         fflush(NULL);
         _exit((int)rc);
@@ -483,11 +711,12 @@ static int get_cache_path(char *out, size_t cap) {
         return 1;
     }
     char exe_path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (n <= 0 || (size_t)n + 16 >= cap) {
+    if (!get_self_exe_path(exe_path, sizeof(exe_path))) {
         return 0;
     }
-    exe_path[n] = '\0';
+    if (strlen(exe_path) + 16 >= cap) {
+        return 0;
+    }
     snprintf(out, cap, "%s.jit.cache", exe_path);
     return 1;
 }
@@ -500,13 +729,18 @@ static void preload_libllvm_global(const char *driver_path) {
     char llvm_path[PATH_MAX];
     if (dir_len + 40 < sizeof(llvm_path)) {
         memcpy(llvm_path, driver_path, dir_len);
+#ifdef __APPLE__
+        snprintf(llvm_path + dir_len, sizeof(llvm_path) - dir_len, "/libLLVM.dylib");
+#else
         snprintf(llvm_path + dir_len, sizeof(llvm_path) - dir_len,
                  "/libLLVM.so.23.1-rust-dev");
+#endif
         dlopen(llvm_path, RTLD_LAZY | RTLD_GLOBAL);
     }
 }
 
 int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
+#ifndef __APPLE__
     /* Ensure glibc reserves enough static TLS surplus if librustc_driver.so is ever
      * dlopen'd (either on cold run or lazily on a warm-run cache miss). */
     if (!getenv("RUSTC_LAZY_JIT_TLS_REEXEC")) {
@@ -524,6 +758,7 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
             execv("/proc/self/exe", argv);
         }
     }
+#endif
 
     const char *driver_path = getenv("RUSTC_FAST_DRIVER_SO");
     char *owned_driver = NULL;
@@ -546,6 +781,9 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
                 owned_rt = extract_json_string(buf, "rt_so");
                 if (owned_rt && owned_rt[0]) {
                     snprintf(g_saved_rt_path, sizeof(g_saved_rt_path), "%s", owned_rt);
+#ifdef __APPLE__
+                    atexit(macos_shutdown_active_atexit);
+#endif
                 }
                 free(buf);
             }
@@ -560,7 +798,7 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
         return 101;
     }
 
-    /* Ultra-Fast Warm Path: dlopen(<exe>.jit.so) directly with ZERO libLLVM.so / LLJIT! */
+    /* Ultra-Fast Warm Path: dlopen(<exe>.jit.{so,dylib}) directly with ZERO libLLVM / LLJIT! */
     const char *no_cache = getenv("RUSTC_FAST_LAZY_JIT_NO_CACHE");
     char cache_path[PATH_MAX];
     int has_cache_path = get_cache_path(cache_path, sizeof(cache_path));
@@ -576,8 +814,8 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
 
     preload_libllvm_global(driver_path);
 
-    /* Fallback Warm Path: if valid <exe>.jit.cache exists, run via librustc_fast_lazy_jit_rt.so
-     * WITHOUT loading librustc_driver.so at all! */
+    /* Fallback Warm Path: if valid <exe>.jit.cache exists, run via librustc_fast_lazy_jit_rt
+     * WITHOUT loading librustc_driver at all! */
     if ((!no_cache || no_cache[0] != '1') && owned_rt && owned_rt[0] && has_cache_path) {
         struct stat cst;
         if (stat(cache_path, &cst) == 0 && cst.st_size > 32) {
@@ -598,11 +836,12 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
         }
     }
 
-    /* Cold Path: load librustc_driver.so with RTLD_LOCAL so its std/jemalloc stay isolated
+    /* Cold Path: load librustc_driver with RTLD_LOCAL so its std/allocator stay isolated
      * from the target binary's global symbol namespace. */
     void *handle = dlopen(driver_path, RTLD_LAZY | RTLD_LOCAL);
     if (!handle) {
         const char *err = dlerror();
+#ifndef __APPLE__
         if (err && strstr(err, "static TLS") && !getenv("RUSTC_LAZY_JIT_TLS_REEXEC")) {
             setenv("RUSTC_LAZY_JIT_TLS_REEXEC", "1", 1);
             const char *old_tunables = getenv("GLIBC_TUNABLES");
@@ -616,6 +855,7 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
             }
             execv("/proc/self/exe", argv);
         }
+#endif
         fprintf(stderr, "[rustc-jit] dlopen(%s) failed: %s\n", driver_path, err ? err : "unknown");
         free(owned_driver);
         free(owned_rt);

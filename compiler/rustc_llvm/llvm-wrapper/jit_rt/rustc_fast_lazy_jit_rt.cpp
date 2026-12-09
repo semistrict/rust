@@ -22,7 +22,15 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <limits.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <pthread.h>
+#else
 #include <link.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,8 +46,182 @@
 using namespace llvm;
 using namespace llvm::orc;
 
+#ifndef STT_NOTYPE
+#define STT_NOTYPE llvm::ELF::STT_NOTYPE
+#define STT_FUNC llvm::ELF::STT_FUNC
+#define STT_TLS llvm::ELF::STT_TLS
+#define STT_GNU_IFUNC llvm::ELF::STT_GNU_IFUNC
+#define STB_LOCAL llvm::ELF::STB_LOCAL
+#endif
+
 namespace {
 
+static bool get_self_exe_path(char *Out, size_t Cap) {
+#ifdef __APPLE__
+    char Raw[PATH_MAX];
+    uint32_t Sz = static_cast<uint32_t>(sizeof(Raw));
+    if (_NSGetExecutablePath(Raw, &Sz) != 0) return false;
+    char Resolved[PATH_MAX];
+    const char *Src = realpath(Raw, Resolved) ? Resolved : Raw;
+    size_t Len = std::strlen(Src);
+    if (Len == 0 || Len + 1 > Cap) return false;
+    std::memcpy(Out, Src, Len + 1);
+    return true;
+#else
+    ssize_t N = readlink("/proc/self/exe", Out, Cap - 1);
+    if (N <= 0 || static_cast<size_t>(N) + 1 > Cap) return false;
+    Out[N] = '\0';
+    return true;
+#endif
+}
+
+static inline StringRef strip_macho_prefix(StringRef S) {
+#ifdef __APPLE__
+    if (S.size() > 1 && S[0] == '_') return S.drop_front(1);
+#endif
+    return S;
+}
+
+#if defined(__aarch64__)
+constexpr uint32_t MAX_STUBS = 131072;
+constexpr size_t STUB_STRIDE = 32;
+constexpr size_t REGION_BYTES = static_cast<size_t>(MAX_STUBS) * STUB_STRIDE; /* 4 MiB each */
+constexpr size_t GOT_BYTES = static_cast<size_t>(MAX_STUBS) * sizeof(void *); /* 1 MiB */
+constexpr uint32_t CHUNK_STUBS = 1024; /* 32 KiB chunks initialized lazily */
+
+struct StubTable {
+    uint8_t *CodeBase = nullptr;
+    uint8_t *Stubs = nullptr;
+    uint8_t *SlowThunks = nullptr;
+    void **Got = nullptr;
+    uint32_t NextId = 0;
+    uint32_t PreparedChunks = 0;
+    std::mutex Mu;
+
+    bool init() {
+#ifdef __APPLE__
+        void *CodeMem = mmap(nullptr, 2 * REGION_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                             MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+        void *CodeMem = mmap(nullptr, 2 * REGION_BYTES, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+        if (CodeMem == MAP_FAILED) return false;
+        void *GotMem = mmap(nullptr, GOT_BYTES, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (GotMem == MAP_FAILED) {
+            munmap(CodeMem, 2 * REGION_BYTES);
+            return false;
+        }
+        CodeBase = static_cast<uint8_t *>(CodeMem);
+        Stubs = CodeBase;
+        SlowThunks = CodeBase + REGION_BYTES;
+        Got = static_cast<void **>(GotMem);
+        return true;
+    }
+
+    ~StubTable() {
+        if (CodeBase) munmap(CodeBase, 2 * REGION_BYTES);
+        if (Got) munmap(Got, GOT_BYTES);
+    }
+
+    bool ensureChunk(uint32_t Id) {
+        uint32_t ChunkIdx = Id / CHUNK_STUBS;
+        while (PreparedChunks <= ChunkIdx) {
+            uint32_t Start = PreparedChunks * CHUNK_STUBS;
+            uint32_t End = Start + CHUNK_STUBS;
+            size_t ByteOff = static_cast<size_t>(Start) * STUB_STRIDE;
+            size_t ByteLen = static_cast<size_t>(CHUNK_STUBS) * STUB_STRIDE;
+
+#ifdef __APPLE__
+            pthread_jit_write_protect_np(0);
+#else
+            if (mprotect(Stubs + ByteOff, ByteLen, PROT_READ | PROT_WRITE) != 0) return false;
+            if (mprotect(SlowThunks + ByteOff, ByteLen, PROT_READ | PROT_WRITE) != 0) return false;
+#endif
+
+            uint64_t CommonAddr =
+                reinterpret_cast<uint64_t>(&rustc_lazy_jit_lazy_trampoline_common);
+            for (uint32_t i = Start; i < End; ++i) {
+                uint8_t *S = Stubs + static_cast<size_t>(i) * STUB_STRIDE;
+                uint32_t *SI = reinterpret_cast<uint32_t *>(S);
+                uint64_t GotSlotAddr = reinterpret_cast<uint64_t>(&Got[i]);
+                /* ldr x16, #16; ldr x16, [x16]; br x16; nop; .quad &Got[i] */
+                SI[0] = 0x58000090u;
+                SI[1] = 0xF9400210u;
+                SI[2] = 0xD61F0200u;
+                SI[3] = 0xD503201Fu;
+                std::memcpy(S + 16, &GotSlotAddr, 8);
+                std::memset(S + 24, 0, 8);
+
+                uint8_t *T = SlowThunks + static_cast<size_t>(i) * STUB_STRIDE;
+                uint32_t *TI = reinterpret_cast<uint32_t *>(T);
+                /* adr x16, #0; ldr x17, #12; br x17; nop; .quad &common */
+                TI[0] = 0x10000010u;
+                TI[1] = 0x58000071u;
+                TI[2] = 0xD61F0220u;
+                TI[3] = 0xD503201Fu;
+                std::memcpy(T + 16, &CommonAddr, 8);
+                std::memset(T + 24, 0, 8);
+
+                __atomic_store_n(&Got[i], static_cast<void *>(T), __ATOMIC_RELAXED);
+            }
+
+#ifdef __APPLE__
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(Stubs + ByteOff, ByteLen);
+            sys_icache_invalidate(SlowThunks + ByteOff, ByteLen);
+#else
+            if (mprotect(Stubs + ByteOff, ByteLen, PROT_READ | PROT_EXEC) != 0) return false;
+            if (mprotect(SlowThunks + ByteOff, ByteLen, PROT_READ | PROT_EXEC) != 0) return false;
+            __builtin___clear_cache(reinterpret_cast<char *>(Stubs + ByteOff),
+                                    reinterpret_cast<char *>(Stubs + ByteOff + ByteLen));
+            __builtin___clear_cache(reinterpret_cast<char *>(SlowThunks + ByteOff),
+                                    reinterpret_cast<char *>(SlowThunks + ByteOff + ByteLen));
+#endif
+            PreparedChunks++;
+        }
+        return true;
+    }
+
+    void *stubAddr(uint32_t Id) const {
+        return static_cast<void *>(Stubs + static_cast<size_t>(Id) * STUB_STRIDE);
+    }
+
+    void *allocStub(uint32_t *OutId) {
+        std::lock_guard<std::mutex> Lock(Mu);
+        if (NextId >= MAX_STUBS) return nullptr;
+        uint32_t Id = NextId++;
+        if (!ensureChunk(Id)) return nullptr;
+        *OutId = Id;
+        return stubAddr(Id);
+    }
+
+    void patch(uint32_t Id, void *Addr) {
+        if (Id < MAX_STUBS && Addr) {
+            __atomic_store_n(&Got[Id], Addr, __ATOMIC_RELEASE);
+        }
+    }
+
+    void *loadGot(uint32_t Id) {
+        if (Id >= MAX_STUBS) return nullptr;
+        return __atomic_load_n(&Got[Id], __ATOMIC_ACQUIRE);
+    }
+
+    bool isSlowThunk(uint32_t Id, void *Ptr) const {
+        return Ptr == static_cast<const void *>(SlowThunks + static_cast<size_t>(Id) * STUB_STRIDE);
+    }
+
+    bool decodeRetAddr(uintptr_t RetAddr, uint32_t *OutId) const {
+        uintptr_t TBase = reinterpret_cast<uintptr_t>(SlowThunks);
+        if (RetAddr < TBase || RetAddr >= TBase + REGION_BYTES) return false;
+        uintptr_t Off = RetAddr - TBase;
+        if ((Off & (STUB_STRIDE - 1)) != 0) return false;
+        *OutId = static_cast<uint32_t>(Off / STUB_STRIDE);
+        return true;
+    }
+};
+#else
 /*
  * Contiguous 6 MiB W^X lazy trampoline slab (demand-paged by Linux):
  *   [0 .. 2 MiB)    : RX Stub Table       (262,144 x 8B: `jmp [rip + disp32]`)
@@ -48,6 +230,7 @@ namespace {
  *   [6 MiB .. +4KB) : RW Meta Page        (holds common trampoline fn ptr)
  */
 constexpr uint32_t MAX_STUBS = 262144;
+constexpr size_t STUB_STRIDE = 8;
 constexpr size_t REGION_BYTES = 2 * 1024 * 1024;
 constexpr size_t TOTAL_MMAP_BYTES = 3 * REGION_BYTES + 4096;
 constexpr uint32_t CHUNK_STUBS = 4096; /* 32 KiB chunks initialized lazily */
@@ -127,6 +310,10 @@ struct StubTable {
         return true;
     }
 
+    void *stubAddr(uint32_t Id) const {
+        return static_cast<void *>(Stubs + static_cast<size_t>(Id) * 8);
+    }
+
     void *allocStub(uint32_t *OutId) {
         std::lock_guard<std::mutex> Lock(Mu);
         if (NextId >= MAX_STUBS)
@@ -135,7 +322,7 @@ struct StubTable {
         if (!ensureChunk(Id))
             return nullptr;
         *OutId = Id;
-        return static_cast<void *>(Stubs + static_cast<size_t>(Id) * 8);
+        return stubAddr(Id);
     }
 
     void patch(uint32_t Id, void *Addr) {
@@ -165,6 +352,7 @@ struct StubTable {
         return true;
     }
 };
+#endif
 
 struct RecordedObj {
     std::string Name;
@@ -373,21 +561,43 @@ extern "C" void *rustc_lazy_jit_tls_get_addr(const LazyJitTlsDesc *Desc) {
     return Buf;
 }
 
+#ifdef __APPLE__
+struct MachOTlvDesc {
+    void *(*Thunk)(MachOTlvDesc *);
+    uint64_t SlotId;
+    const void *TemplateAddr;
+};
+
+extern "C" void *rustc_lazy_jit_macho_tlv_thunk(MachOTlvDesc *Desc) {
+    if (!Desc) return nullptr;
+    LazyJitTlsDesc Compat{Desc->SlotId, Desc->TemplateAddr};
+    return rustc_lazy_jit_tls_get_addr(&Compat);
+}
+#endif
+
 static void *lookup_exe_symtab(RustcLazyJitRt *Rt, const std::string &Name) {
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
     if (!Rt->ExeSymtabLoaded) {
         Rt->ExeSymtabLoaded = true;
-        uintptr_t ExeBase = 0;
+        intptr_t ExeBase = 0;
+        char ExePath[PATH_MAX];
+        if (!get_self_exe_path(ExePath, sizeof(ExePath))) {
+            return nullptr;
+        }
+#ifdef __APPLE__
+        ExeBase = _dyld_get_image_vmaddr_slide(0);
+#else
         dl_iterate_phdr(
             [](struct dl_phdr_info *Info, size_t, void *Data) -> int {
                 if (!Info->dlpi_name || Info->dlpi_name[0] == '\0') {
-                    *static_cast<uintptr_t *>(Data) = static_cast<uintptr_t>(Info->dlpi_addr);
+                    *static_cast<intptr_t *>(Data) = static_cast<intptr_t>(Info->dlpi_addr);
                     return 1;
                 }
                 return 0;
             },
             &ExeBase);
-        auto BinOrErr = object::ObjectFile::createObjectFile("/proc/self/exe");
+#endif
+        auto BinOrErr = object::ObjectFile::createObjectFile(ExePath);
         if (!BinOrErr) {
             consumeError(BinOrErr.takeError());
             return nullptr;
@@ -416,13 +626,20 @@ static void *lookup_exe_symtab(RustcLazyJitRt *Rt, const std::string &Name) {
                         consumeError(SecOrErr.takeError());
                     }
                 }
+            } else {
+                auto SecOrErr = Sym.getSection();
+                if (SecOrErr && *SecOrErr != Obj->section_end()) {
+                    IsFunc = (*SecOrErr)->isText();
+                } else if (!SecOrErr) {
+                    consumeError(SecOrErr.takeError());
+                }
             }
             auto NameOrErr = Sym.getName();
             if (!NameOrErr) {
                 consumeError(NameOrErr.takeError());
                 continue;
             }
-            StringRef SN = *NameOrErr;
+            StringRef SN = strip_macho_prefix(*NameOrErr);
             if (SN.empty()) continue;
             auto AddrOrErr = Sym.getAddress();
             if (!AddrOrErr) {
@@ -432,8 +649,9 @@ static void *lookup_exe_symtab(RustcLazyJitRt *Rt, const std::string &Name) {
             uint64_t Addr = *AddrOrErr;
             if (Addr == 0) continue;
             uintptr_t FinalAddr =
-                (Flags & object::SymbolRef::SF_Absolute) ? static_cast<uintptr_t>(Addr)
-                                                         : (ExeBase + static_cast<uintptr_t>(Addr));
+                (Flags & object::SymbolRef::SF_Absolute)
+                    ? static_cast<uintptr_t>(Addr)
+                    : static_cast<uintptr_t>(static_cast<intptr_t>(Addr) + ExeBase);
             std::string SName = SN.str();
             Rt->ExeSymtab.try_emplace(SName, reinterpret_cast<void *>(FinalAddr));
             Rt->ExeSymIsFunc.try_emplace(std::move(SName), IsFunc);
@@ -454,13 +672,18 @@ static void *lazy_jit_osr_fallback_sym(void *Ctx, const char *Name) {
     if (Key == "__tls_get_addr") {
         return reinterpret_cast<void *>(&rustc_lazy_jit_tls_get_addr);
     }
+#ifdef __APPLE__
+    if (Key == "_tlv_bootstrap") {
+        return reinterpret_cast<void *>(&rustc_lazy_jit_macho_tlv_thunk);
+    }
+#endif
     {
         std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
         /* Canonical function pointer identity: if a W^X stub was EVER created for Key,
          * ALWAYS return its stub address so fn_addr_eq matches across Tier-0 and Tier-1! */
         auto SIt = Rt->NameToStub.find(Key);
         if (SIt != Rt->NameToStub.end()) {
-            return static_cast<void *>(Rt->Stubs.Stubs + static_cast<size_t>(SIt->second) * 8);
+            return Rt->Stubs.stubAddr(SIt->second);
         }
         auto It = Rt->CompiledSyms.find(Key);
         if (It != Rt->CompiledSyms.end() && It->second) {
@@ -673,16 +896,21 @@ static bool ensure_osr_engine_loaded(RustcLazyJitRt *Rt) {
     if (const char *EnvPath = getenv("RUSTC_FAST_JIT_ENGINE"); EnvPath && EnvPath[0]) {
         EnginePath = EnvPath;
     } else {
+#ifdef __APPLE__
+        const char *EngineLibName = "librustc_fast_jit_engine.dylib";
+#else
+        const char *EngineLibName = "librustc_fast_jit_engine.so";
+#endif
         Dl_info Dli{};
         if (dladdr(reinterpret_cast<void *>(&rustc_lazy_jit_rt_create), &Dli) && Dli.dli_fname) {
             std::string SelfPath(Dli.dli_fname);
             size_t Slash = SelfPath.rfind('/');
             if (Slash != std::string::npos) {
-                EnginePath = SelfPath.substr(0, Slash + 1) + "librustc_fast_jit_engine.so";
+                EnginePath = SelfPath.substr(0, Slash + 1) + EngineLibName;
             }
         }
         if (EnginePath.empty()) {
-            EnginePath = "librustc_fast_jit_engine.so";
+            EnginePath = EngineLibName;
         }
     }
 
@@ -868,6 +1096,66 @@ public:
         (void)MR;
         RustcLazyJitRt *RtPtr = Rt;
         Config.PreFixupPasses.push_back([RtPtr](jitlink::LinkGraph &LG) -> Error {
+#ifdef __APPLE__
+            if (auto *TvSec = LG.findSectionByName("__DATA,__thread_vars")) {
+                for (auto *B : TvSec->blocks()) {
+                    if (B->getSize() < 24) continue;
+                    std::string SymName;
+                    for (auto *S : TvSec->symbols()) {
+                        if (&S->getBlock() == B && S->hasName()) {
+                            StringRef N = strip_macho_prefix(*S->getName());
+                            SymName.assign(N.data(), N.size());
+                            break;
+                        }
+                    }
+                    size_t SymSize = 64;
+                    bool HasDef = false;
+                    bool IsZero = true;
+                    for (auto &E : B->edges()) {
+                        if (E.getOffset() == 16) {
+                            auto &Target = E.getTarget();
+                            if (Target.isDefined()) {
+                                HasDef = true;
+                                SymSize = Target.getSize();
+                                if (SymSize == 0) SymSize = Target.getBlock().getSize();
+                                if (SymSize == 0) SymSize = 64;
+                                IsZero = Target.getBlock().isZeroFill();
+                            }
+                            break;
+                        }
+                    }
+                    uint64_t SlotId = 0;
+                    {
+                        std::lock_guard<std::mutex> Lock(RtPtr->TlsMu);
+                        if (!SymName.empty()) {
+                            auto It = RtPtr->NameToTlsSlot.find(SymName);
+                            if (It != RtPtr->NameToTlsSlot.end()) {
+                                SlotId = It->second;
+                                if (HasDef) {
+                                    RtPtr->TlsSlots[SlotId].Size = SymSize;
+                                    RtPtr->TlsSlots[SlotId].IsZeroFill = IsZero;
+                                }
+                            } else {
+                                SlotId = RtPtr->TlsSlots.size();
+                                RtPtr->TlsSlots.push_back(LazyJitTlsSlotMeta{
+                                    HasDef ? SymSize : 64,
+                                    HasDef ? IsZero : true,
+                                });
+                                RtPtr->NameToTlsSlot.emplace(SymName, SlotId);
+                            }
+                        } else {
+                            SlotId = RtPtr->TlsSlots.size();
+                            RtPtr->TlsSlots.push_back(LazyJitTlsSlotMeta{
+                                HasDef ? SymSize : 64,
+                                HasDef ? IsZero : true,
+                            });
+                        }
+                    }
+                    auto Content = B->getMutableContent(LG);
+                    std::memcpy(Content.data() + 8, &SlotId, sizeof(SlotId));
+                }
+            }
+#endif
             auto *TlsSec = LG.findSectionByName("$__TLSINFO");
             if (!TlsSec) return Error::success();
             for (auto *B : TlsSec->blocks()) {
@@ -960,7 +1248,9 @@ public:
          * functions (no FnDesc reference), so Tier-1 DefFnMap sees 100% of tiny helpers
          * like Gc::inner_ptr, ptr::add, _mm256_movemask_epi8, Simd::splat! */
         Config.PrePrunePasses.push_back([](jitlink::LinkGraph &LG) -> Error {
-            if (auto *Sec = LG.findSectionByName("rustc_jit_mods")) {
+            auto *Sec = LG.findSectionByName("__DATA,rustc_jit_mods");
+            if (!Sec) Sec = LG.findSectionByName("rustc_jit_mods");
+            if (Sec) {
                 for (auto *Sym : Sec->symbols()) {
                     Sym->setLive(true);
                 }
@@ -985,7 +1275,8 @@ public:
                 }
                 fflush(RtPtr->PerfMapFile);
             }
-            auto *Sec = LG.findSectionByName("rustc_jit_mods");
+            auto *Sec = LG.findSectionByName("__DATA,rustc_jit_mods");
+            if (!Sec) Sec = LG.findSectionByName("rustc_jit_mods");
             if (!Sec) return Error::success();
             std::vector<const RustcJitModuleDesc *> Found;
             for (auto *B : Sec->blocks()) {
@@ -1092,12 +1383,11 @@ public:
                     for (jitlink::Symbol *Sym : LG.defined_symbols()) {
                         if (!Sym->hasName() || Sym->getScope() == jitlink::Scope::Local)
                             continue;
-                        StringRef SR = *Sym->getName();
+                        StringRef SR = strip_macho_prefix(*Sym->getName());
                         std::string Name(SR.data(), SR.size());
                         auto It = RtPtr->NameToStub.find(Name);
                         if (It != RtPtr->NameToStub.end()) {
-                            void *StubAddr = static_cast<void *>(
-                                RtPtr->Stubs.Stubs + static_cast<size_t>(It->second) * 8);
+                            void *StubAddr = RtPtr->Stubs.stubAddr(It->second);
                             std::string LocalName = "__rljit_canon_" + Name;
                             auto &Abs = LG.addAbsoluteSymbol(
                                 LocalName, ExecutorAddr::fromPtr(StubAddr), 0,
@@ -1111,7 +1401,9 @@ public:
                 for (auto &Sec : LG.sections()) {
                     StringRef SecName = Sec.getName();
                     if (SecName == ".eh_frame" || SecName == ".gcc_except_table" ||
-                        SecName.starts_with(".debug") || SecName == "$__TLSINFO") {
+                        SecName.starts_with(".debug") || SecName == "$__TLSINFO" ||
+                        SecName == "__TEXT,__eh_frame" || SecName == "__TEXT,__gcc_except_tab" ||
+                        SecName == "__DATA,__thread_vars" || SecName == "__LD,__compact_unwind") {
                         continue;
                     }
                     for (auto *B : Sec.blocks()) {
@@ -1156,7 +1448,7 @@ public:
                         const SymbolLookupSet &LookupSet) override {
         SymbolMap Added;
         for (const auto &KV : LookupSet) {
-            StringRef Name = *KV.first;
+            StringRef Name = strip_macho_prefix(*KV.first);
             std::string NameStr(Name.data(), Name.size());
 
             if (NameStr == "__tls_get_addr") {
@@ -1165,6 +1457,14 @@ public:
                     JITSymbolFlags::Exported);
                 continue;
             }
+#ifdef __APPLE__
+            if (NameStr == "_tlv_bootstrap") {
+                Added[KV.first] = ExecutorSymbolDef(
+                    ExecutorAddr::fromPtr(&rustc_lazy_jit_macho_tlv_thunk),
+                    JITSymbolFlags::Exported);
+                continue;
+            }
+#endif
             if (NameStr == "__rustc_jit_compile_fn") {
                 Added[KV.first] = ExecutorSymbolDef(
                     ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_compile_fn),
@@ -1183,8 +1483,7 @@ public:
                 std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
                 auto SIt = Rt->NameToStub.find(NameStr);
                 if (SIt != Rt->NameToStub.end()) {
-                    void *StubAddr = static_cast<void *>(
-                        Rt->Stubs.Stubs + static_cast<size_t>(SIt->second) * 8);
+                    void *StubAddr = Rt->Stubs.stubAddr(SIt->second);
                     Added[KV.first] = ExecutorSymbolDef(
                         ExecutorAddr::fromPtr(StubAddr), JITSymbolFlags::Exported);
                     continue;
@@ -1427,6 +1726,10 @@ extern "C" RustcLazyJitRt *rustc_lazy_jit_rt_create(RustcLazyJitResolveStubCb Re
     SymbolMap HookOverrides;
     HookOverrides[Rt->JIT->mangleAndIntern("__tls_get_addr")] = ExecutorSymbolDef(
         ExecutorAddr::fromPtr(&rustc_lazy_jit_tls_get_addr), JITSymbolFlags::Exported);
+#ifdef __APPLE__
+    HookOverrides[Rt->JIT->mangleAndIntern("_tlv_bootstrap")] = ExecutorSymbolDef(
+        ExecutorAddr::fromPtr(&rustc_lazy_jit_macho_tlv_thunk), JITSymbolFlags::Exported);
+#endif
     HookOverrides[Rt->JIT->mangleAndIntern("__rustc_jit_compile_fn")] = ExecutorSymbolDef(
         ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_compile_fn), JITSymbolFlags::Exported);
     HookOverrides[Rt->JIT->mangleAndIntern("__rustc_osr_enter")] = ExecutorSymbolDef(
@@ -1623,7 +1926,7 @@ extern "C" void *rustc_lazy_jit_rt_get_or_create_stub(RustcLazyJitRt *Rt,
     if (It != Rt->NameToStub.end()) {
         uint32_t Id = It->second;
         if (OutStubId) *OutStubId = Id;
-        return static_cast<void *>(Rt->Stubs.Stubs + static_cast<size_t>(Id) * 8);
+        return Rt->Stubs.stubAddr(Id);
     }
     uint32_t Id = 0;
     void *Addr = Rt->Stubs.allocStub(&Id);
@@ -1713,6 +2016,56 @@ extern "C" void rustc_lazy_jit_rt_attach_callbacks(RustcLazyJitRt *Rt,
 
 static bool run_cmd_quiet(const char *const *Argv, bool Quiet = true);
 
+#ifdef __APPLE__
+static bool weaken_macho_obj(const std::string &InPath, const std::string &OutPath) {
+    FILE *InF = fopen(InPath.c_str(), "rb");
+    if (!InF) return false;
+    fseek(InF, 0, SEEK_END);
+    long Sz = ftell(InF);
+    fseek(InF, 0, SEEK_SET);
+    if (Sz < static_cast<long>(sizeof(struct mach_header_64))) {
+        fclose(InF);
+        return false;
+    }
+    std::vector<uint8_t> Buf(static_cast<size_t>(Sz));
+    if (fread(Buf.data(), 1, Buf.size(), InF) != Buf.size()) {
+        fclose(InF);
+        return false;
+    }
+    fclose(InF);
+
+    auto *MH = reinterpret_cast<struct mach_header_64 *>(Buf.data());
+    if (MH->magic != MH_MAGIC_64) return false;
+    size_t Off = sizeof(struct mach_header_64);
+    for (uint32_t ci = 0; ci < MH->ncmds; ++ci) {
+        if (Off + sizeof(struct load_command) > Buf.size()) break;
+        auto *LC = reinterpret_cast<struct load_command *>(Buf.data() + Off);
+        if (LC->cmdsize < sizeof(struct load_command) || Off + LC->cmdsize > Buf.size()) break;
+        if (LC->cmd == LC_SYMTAB && LC->cmdsize >= sizeof(struct symtab_command)) {
+            auto *SC = reinterpret_cast<struct symtab_command *>(LC);
+            if (static_cast<size_t>(SC->symoff) +
+                    static_cast<size_t>(SC->nsyms) * sizeof(struct nlist_64) <= Buf.size()) {
+                auto *Syms = reinterpret_cast<struct nlist_64 *>(Buf.data() + SC->symoff);
+                for (uint32_t k = 0; k < SC->nsyms; ++k) {
+                    if ((Syms[k].n_type & N_STAB) != 0) continue;
+                    if ((Syms[k].n_type & N_EXT) != 0 &&
+                        (Syms[k].n_type & N_TYPE) == N_SECT) {
+                        Syms[k].n_desc |= N_WEAK_DEF;
+                    }
+                }
+            }
+        }
+        Off += LC->cmdsize;
+    }
+
+    FILE *OutF = fopen(OutPath.c_str(), "wb");
+    if (!OutF) return false;
+    bool Ok = (fwrite(Buf.data(), 1, Buf.size(), OutF) == Buf.size());
+    fclose(OutF);
+    return Ok;
+}
+#endif
+
 static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
                                       std::vector<uint8_t> &OutMerged) {
     if (Objs.size() <= 1) return false;
@@ -1745,10 +2098,14 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
         }
         fclose(OF);
         if (MergeOntoExisting && i > 0) {
-            /* Weaken newly added miss objects so any symbol already defined in
-             * lazy_jit_merged (STB_GLOBAL) wins cleanly during `ld.lld -r` without
-             * duplicate symbol errors! */
             std::string WP = DirStr + "/" + std::to_string(i) + ".w.o";
+#ifdef __APPLE__
+            if (weaken_macho_obj(P, WP)) {
+                rename(WP.c_str(), P.c_str());
+            } else {
+                unlink(WP.c_str());
+            }
+#else
             const char *Oc1[] = {"llvm-objcopy", "--weaken", P.c_str(), WP.c_str(), nullptr};
             const char *Oc2[] = {"objcopy", "--weaken", P.c_str(), WP.c_str(), nullptr};
             if (run_cmd_quiet(Oc1, true) || run_cmd_quiet(Oc2, true)) {
@@ -1756,6 +2113,7 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
             } else {
                 unlink(WP.c_str());
             }
+#endif
         }
         fprintf(Rsp, "%s\n", P.c_str());
     }
@@ -1763,6 +2121,25 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
 
     bool MergedOk = false;
     if (WriteOk) {
+#ifdef __APPLE__
+        const char *Argv[] = {"ld", "-r", "-arch", "arm64", "-filelist", RspPath.c_str(),
+                              "-o", OutPath.c_str(), nullptr};
+        if (run_cmd_quiet(Argv, true)) {
+            struct stat St{};
+            if (stat(OutPath.c_str(), &St) == 0 && St.st_size > 0) {
+                FILE *MF = fopen(OutPath.c_str(), "rb");
+                if (MF) {
+                    OutMerged.resize(static_cast<size_t>(St.st_size));
+                    if (fread(OutMerged.data(), 1, OutMerged.size(), MF) == OutMerged.size()) {
+                        MergedOk = true;
+                    } else {
+                        OutMerged.clear();
+                    }
+                    fclose(MF);
+                }
+            }
+        }
+#else
         std::string AtRsp = "@" + RspPath;
         const char *Linkers[] = {"ld.lld", "ld", nullptr};
         for (int li = 0; Linkers[li] && !MergedOk; ++li) {
@@ -1797,6 +2174,7 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
                 }
             }
         }
+#endif
     }
 
     for (size_t i = 0; i < Objs.size(); ++i) {
@@ -1851,7 +2229,7 @@ static bool scan_elf_obj_syms(const std::string &Path,
             consumeError(NameOrErr.takeError());
             continue;
         }
-        StringRef SN = *NameOrErr;
+        StringRef SN = strip_macho_prefix(*NameOrErr);
         if (SN.empty()) continue;
         if (Flags & object::SymbolRef::SF_Undefined) {
             Undef.insert(SN.str());
@@ -1859,6 +2237,8 @@ static bool scan_elf_obj_syms(const std::string &Path,
             if (IsElf) {
                 object::ELFSymbolRef ESym(Sym);
                 if (ESym.getBinding() == STB_LOCAL) continue;
+            } else if (!(Flags & object::SymbolRef::SF_Global)) {
+                continue;
             }
             Defined.insert(SN.str());
         }
@@ -1885,10 +2265,17 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
         BaseStr.compare(BaseStr.size() - Suffix.size(), Suffix.size(), Suffix) == 0) {
         BaseStr.resize(BaseStr.size() - Suffix.size());
     }
+#ifdef __APPLE__
+    std::string SoPath = BaseStr + ".jit.dylib";
+    std::string SoTmp = SoPath + ".tmp." + std::to_string(getpid());
+    std::string MetaPath = BaseStr + ".jit.dylib.meta";
+    std::string MetaTmp = MetaPath + ".tmp." + std::to_string(getpid());
+#else
     std::string SoPath = BaseStr + ".jit.so";
     std::string SoTmp = SoPath + ".tmp." + std::to_string(getpid());
     std::string MetaPath = BaseStr + ".jit.so.meta";
     std::string MetaTmp = MetaPath + ".tmp." + std::to_string(getpid());
+#endif
 
     char DirTmpl[] = "/tmp/rljit_so_XXXXXX";
     char *Dir = mkdtemp(DirTmpl);
@@ -1919,14 +2306,18 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
         std::string WeakP = DirStr + "/t0w_" + std::to_string(oi) + ".o";
         Ok = writeBytes(OrigP, Rt->RecordedObjs[oi].Bytes.data(), Rt->RecordedObjs[oi].Bytes.size());
         if (Ok) {
+#ifdef __APPLE__
+            Ok = weaken_macho_obj(OrigP, WeakP);
+#else
             const char *ObjCopy1[] = {"llvm-objcopy", "--weaken", OrigP.c_str(), WeakP.c_str(), nullptr};
             const char *ObjCopy2[] = {"objcopy", "--weaken", OrigP.c_str(), WeakP.c_str(), nullptr};
             Ok = run_cmd_quiet(ObjCopy1, !Stats) || run_cmd_quiet(ObjCopy2, !Stats);
+#endif
             if (Ok) {
                 TempFiles.push_back(WeakP);
                 WeakPaths.push_back(std::move(WeakP));
             } else if (Stats) {
-                fprintf(stderr, "[rustc-jit] so-cache: objcopy --weaken failed on obj %zu\n", oi);
+                fprintf(stderr, "[rustc-jit] so-cache: weaken failed on obj %zu\n", oi);
             }
         }
     }
@@ -1956,10 +2347,16 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
             }
             fclose(Rsp);
             if (T1WriteOk && Tier1Count > 0) {
+#ifdef __APPLE__
+                const char *LdArgs[] = {"ld", "-r", "-arch", "arm64", "-filelist", RspPath.c_str(),
+                                        "-o", Tier1Path.c_str(), nullptr};
+                if (run_cmd_quiet(LdArgs, !Stats)) {
+#else
                 std::string AtRsp = "@" + RspPath;
                 const char *LldArgs[] = {"ld.lld", "-r", "-o", Tier1Path.c_str(), AtRsp.c_str(), nullptr};
                 const char *LdArgs[] = {"ld", "-r", "-o", Tier1Path.c_str(), AtRsp.c_str(), nullptr};
                 if (run_cmd_quiet(LldArgs, !Stats) || run_cmd_quiet(LdArgs, !Stats)) {
+#endif
                     HasTier1 = true;
                     TempFiles.push_back(Tier1Path);
                 } else {
@@ -1999,6 +2396,7 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
             if (S.empty() || S.rfind("llvm.", 0) == 0 ||
                 S.find('@') != std::string::npos || S.find('"') != std::string::npos ||
                 S == "_GLOBAL_OFFSET_TABLE_" || S == "__tls_get_addr" ||
+                S == "_tlv_bootstrap" || S == "tlv_bootstrap" ||
                 S == "__rustc_osr_enter" || S == "__rustc_jit_compile_fn" ||
                 S == "__rustc_lazy_jit_so_lazy_trampoline") {
                 continue;
@@ -2041,6 +2439,110 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
                 Ok = false;
             } else {
                 TempFiles.push_back(StubsSPath);
+#if defined(__APPLE__) && defined(__aarch64__)
+                fprintf(SF, ".section __DATA,__data\n.p2align 3\n");
+                fprintf(SF, ".globl ___rljit_so_start_ptr\n___rljit_so_start_ptr: .quad _%s\n",
+                        Rt->StartSym.c_str());
+                fprintf(SF, ".globl ___rljit_so_main_ptr\n___rljit_so_main_ptr: .quad _%s\n",
+                        Rt->MainSym.c_str());
+                fprintf(SF, ".globl ___rljit_so_exe_count\n___rljit_so_exe_count: .quad %zu\n", ExeSyms.size());
+                fprintf(SF, ".globl ___rljit_so_exe_got\n___rljit_so_exe_got:\n");
+                for (size_t j = 0; j < ExeSyms.size(); ++j) {
+                    fprintf(SF, "Lexe_got_%zu: .quad 0\n", j);
+                }
+                fprintf(SF, ".globl ___rljit_so_exe_names\n___rljit_so_exe_names:\n");
+                for (size_t j = 0; j < ExeSyms.size(); ++j) {
+                    fprintf(SF, "  .quad Lexe_s%zu\n", j);
+                }
+
+                fprintf(SF, ".globl ___rljit_so_lazy_count\n___rljit_so_lazy_count: .quad %zu\n", LazySyms.size());
+                fprintf(SF, ".globl ___rljit_so_lazy_got\n___rljit_so_lazy_got:\n");
+                for (size_t i = 0; i < LazySyms.size(); ++i) {
+                    fprintf(SF, "Llazy_got_%zu: .quad Llazy_slow_%zu\n", i, i);
+                }
+                fprintf(SF, ".globl ___rljit_so_lazy_names\n___rljit_so_lazy_names:\n");
+                for (size_t i = 0; i < LazySyms.size(); ++i) {
+                    fprintf(SF, "  .quad Llazy_s%zu\n", i);
+                }
+
+                fprintf(SF, ".section __TEXT,__cstring,cstring_literals\n");
+                for (size_t j = 0; j < ExeSyms.size(); ++j) {
+                    fprintf(SF, "Lexe_s%zu: .asciz \"%s\"\n", j, ExeSyms[j].c_str());
+                }
+                for (size_t i = 0; i < LazySyms.size(); ++i) {
+                    fprintf(SF, "Llazy_s%zu: .asciz \"%s\"\n", i, LazySyms[i].c_str());
+                }
+
+                fprintf(SF, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n");
+                /* Strong 1-instruction Tier-1 -O2 trampolines override weakened Tier-0 cleanly in ld64! */
+                if (HasTier1) {
+                    std::unordered_set<std::string> WiredFns;
+                    for (const RecordedTier1Obj &T1 : Rt->RecordedTier1Objs) {
+                        if (T1.IsOsr) continue;
+                        if (!WiredFns.insert(T1.FnName).second) continue;
+                        if (Defined.count(T1.EntryName)) {
+                            fprintf(SF, ".globl _%s\n_%s:\n  b _%s\n",
+                                    T1.FnName.c_str(), T1.FnName.c_str(), T1.EntryName.c_str());
+                        }
+                    }
+                }
+                for (size_t j = 0; j < ExeSyms.size(); ++j) {
+                    fprintf(SF,
+                            ".globl _%s\n_%s:\n"
+                            "  adrp x16, Lexe_got_%zu@PAGE\n"
+                            "  ldr  x16, [x16, Lexe_got_%zu@PAGEOFF]\n"
+                            "  br   x16\n",
+                            ExeSyms[j].c_str(), ExeSyms[j].c_str(), j, j);
+                }
+                for (size_t i = 0; i < LazySyms.size(); ++i) {
+                    fprintf(SF,
+                            ".globl _%s\n_%s:\n"
+                            "  adrp x16, Llazy_got_%zu@PAGE\n"
+                            "  ldr  x16, [x16, Llazy_got_%zu@PAGEOFF]\n"
+                            "  br   x16\n",
+                            LazySyms[i].c_str(), LazySyms[i].c_str(), i, i);
+                    uint32_t Lo = static_cast<uint32_t>(i & 0xFFFFu);
+                    uint32_t Hi = static_cast<uint32_t>((i >> 16) & 0xFFFFu);
+                    fprintf(SF,
+                            "Llazy_slow_%zu:\n"
+                            "  movz x16, #%u\n",
+                            i, Lo);
+                    if (Hi != 0) {
+                        fprintf(SF, "  movk x16, #%u, lsl #16\n", Hi);
+                    }
+                    fprintf(SF,
+                            "  adrp x17, ___rustc_lazy_jit_so_lazy_trampoline@GOTPAGE\n"
+                            "  ldr  x17, [x17, ___rustc_lazy_jit_so_lazy_trampoline@GOTPAGEOFF]\n"
+                            "  br   x17\n");
+                }
+
+                fprintf(SF, ".p2align 2\nLinit_osr:\n");
+                if (HasTier1) {
+                    std::unordered_set<std::string> WiredDescs;
+                    for (const RecordedTier1Obj &T1 : Rt->RecordedTier1Objs) {
+                        if (!T1.IsOsr) continue;
+                        std::string DescName = "__rjosr_d_" + std::to_string(T1.HeaderBBIdx) + "_" + T1.FnName;
+                        if (!WiredDescs.insert(DescName).second) continue;
+                        if (Defined.count(DescName) && Defined.count(T1.EntryName)) {
+                            fprintf(SF,
+                                    "  adrp x0, _%s@GOTPAGE\n"
+                                    "  ldr  x0, [x0, _%s@GOTPAGEOFF]\n"
+                                    "  adrp x1, _%s@GOTPAGE\n"
+                                    "  ldr  x1, [x1, _%s@GOTPAGEOFF]\n"
+                                    "  str  x0, [x1, #0]\n"
+                                    "  mov  w2, #1\n"
+                                    "  str  w2, [x1, #8]\n"
+                                    "  mov  w2, #2\n"
+                                    "  str  w2, [x1, #12]\n",
+                                    T1.EntryName.c_str(), T1.EntryName.c_str(),
+                                    DescName.c_str(), DescName.c_str());
+                            ++OsrWiredCount;
+                        }
+                    }
+                }
+                fprintf(SF, "  ret\n");
+                fprintf(SF, ".section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n  .quad Linit_osr\n");
+#else
                 fprintf(SF, ".section .data\n.p2align 3\n");
                 fprintf(SF, ".globl __rljit_so_start_ptr\n__rljit_so_start_ptr: .quad %s\n",
                         Rt->StartSym.c_str());
@@ -2108,20 +2610,42 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
                 fprintf(SF, "  ret\n");
                 fprintf(SF, ".section .init_array,\"aw\",@init_array\n.p2align 3\n  .quad .Linit_osr\n");
                 fprintf(SF, ".section .note.GNU-stack,\"\",@progbits\n");
+#endif
                 fclose(SF);
             }
         }
     }
 
     if (Ok) {
+#if defined(__APPLE__) && defined(__aarch64__)
+        const char *AsArgs[] = {"clang", "-c", "-arch", "arm64", "-o", StubsOPath.c_str(), StubsSPath.c_str(), nullptr};
+#else
         const char *AsArgs[] = {"as", "--64", "-o", StubsOPath.c_str(), StubsSPath.c_str(), nullptr};
+#endif
         Ok = run_cmd_quiet(AsArgs, !Stats);
         if (Ok) TempFiles.push_back(StubsOPath);
-        else if (Stats) fprintf(stderr, "[rustc-jit] so-cache: as failed\n");
+        else if (Stats) fprintf(stderr, "[rustc-jit] so-cache: assemble failed\n");
     }
 
     if (Ok) {
         std::vector<const char *> LinkArgs;
+#if defined(__APPLE__) && defined(__aarch64__)
+        LinkArgs.push_back("clang");
+        LinkArgs.push_back("-dynamiclib");
+        LinkArgs.push_back("-arch");
+        LinkArgs.push_back("arm64");
+        LinkArgs.push_back("-Wl,-undefined,dynamic_lookup");
+        LinkArgs.push_back("-o");
+        LinkArgs.push_back(SoTmp.c_str());
+        if (HasTier1) LinkArgs.push_back(Tier1Path.c_str());
+        for (const std::string &WP : WeakPaths) {
+            LinkArgs.push_back(WP.c_str());
+        }
+        LinkArgs.push_back(StubsOPath.c_str());
+        LinkArgs.push_back(nullptr);
+        Ok = run_cmd_quiet(LinkArgs.data(), !Stats);
+        if (!Ok && Stats) fprintf(stderr, "[rustc-jit] so-cache: clang -dynamiclib failed\n");
+#else
         auto tryLink = [&](const char *Linker) -> bool {
             LinkArgs.clear();
             LinkArgs.push_back(Linker);
@@ -2142,6 +2666,7 @@ static void build_native_so_cache(RustcLazyJitRt *Rt,
         };
         Ok = tryLink("mold") || tryLink("ld.lld");
         if (!Ok && Stats) fprintf(stderr, "[rustc-jit] so-cache: mold/ld.lld -shared failed\n");
+#endif
     }
 
     if (Ok) {
@@ -2185,8 +2710,9 @@ extern "C" int rustc_lazy_jit_rt_save_cache(RustcLazyJitRt *Rt, const char *Cach
     if (!Rt->CacheDirty || Rt->StartSym.empty() || Rt->MainSym.empty() || Rt->RecordedObjs.empty()) {
         return 0;
     }
+    char SelfExe[PATH_MAX];
     struct stat ExeSt{};
-    if (stat("/proc/self/exe", &ExeSt) != 0) {
+    if (!get_self_exe_path(SelfExe, sizeof(SelfExe)) || stat(SelfExe, &ExeSt) != 0) {
         return -1;
     }
 
@@ -2287,8 +2813,9 @@ extern "C" int rustc_lazy_jit_rt_run_cached(const char *CachePath,
         return -2;
     }
 
+    char SelfExe[PATH_MAX];
     struct stat ExeSt{};
-    if (stat("/proc/self/exe", &ExeSt) != 0 ||
+    if (!get_self_exe_path(SelfExe, sizeof(SelfExe)) || stat(SelfExe, &ExeSt) != 0 ||
         Hdr.ExeMtimeSec != static_cast<int64_t>(ExeSt.st_mtime) ||
         Hdr.ExeSize != static_cast<int64_t>(ExeSt.st_size)) {
         fclose(F);
@@ -2446,8 +2973,9 @@ static void merge_so_miss_into_cache(RustcLazyJitRt *Rt, const char *CachePath) 
         fclose(F);
         return;
     }
+    char SelfExe[PATH_MAX];
     struct stat ExeSt{};
-    if (stat("/proc/self/exe", &ExeSt) != 0 ||
+    if (!get_self_exe_path(SelfExe, sizeof(SelfExe)) || stat(SelfExe, &ExeSt) != 0 ||
         Hdr.ExeMtimeSec != static_cast<int64_t>(ExeSt.st_mtime) ||
         Hdr.ExeSize != static_cast<int64_t>(ExeSt.st_size)) {
         fclose(F);
@@ -2598,9 +3126,7 @@ extern "C" void *rustc_lazy_jit_rt_resolve_so_miss(const char *ManifestPath,
                 g_so_miss_rt->CachePath = EnvC;
             } else {
                 char ExeBuf[PATH_MAX];
-                ssize_t N = readlink("/proc/self/exe", ExeBuf, sizeof(ExeBuf) - 1);
-                if (N > 0) {
-                    ExeBuf[N] = '\0';
+                if (get_self_exe_path(ExeBuf, sizeof(ExeBuf))) {
                     g_so_miss_rt->CachePath = std::string(ExeBuf) + ".jit.cache";
                 }
             }
