@@ -383,6 +383,11 @@ impl<'ll> CodegenCx<'ll, '_> {
 
         debug!(?sym, ?fn_attrs);
 
+        let jvm_active = crate::jvm_jit::is_jvm_jit_active();
+        if jvm_active && !self.tcx.is_foreign_item(def_id) {
+            crate::jvm_jit::record_lazy_static(sym, def_id);
+        }
+
         let g = if def_id.is_local() && !self.tcx.is_foreign_item(def_id) {
             if let Some(g) = self.get_declared_value(sym) {
                 if self.val_ty(g) != self.type_ptr() {
@@ -392,7 +397,7 @@ impl<'ll> CodegenCx<'ll, '_> {
 
             let g = self.declare_global(sym, llty);
 
-            if !self.tcx.is_reachable_non_generic(def_id) {
+            if !jvm_active && !self.tcx.is_reachable_non_generic(def_id) {
                 llvm::set_visibility(g, llvm::Visibility::Hidden);
             }
 
@@ -415,7 +420,7 @@ impl<'ll> CodegenCx<'ll, '_> {
             llvm::set_thread_local_mode(g, self.tls_model);
         }
 
-        let dso_local = self.assume_dso_local(g, true);
+        let dso_local = if jvm_active { false } else { self.assume_dso_local(g, true) };
 
         if !def_id.is_local() {
             let is_eii = fn_attrs.flags.contains(CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM);
@@ -531,7 +536,11 @@ impl<'ll> CodegenCx<'ll, '_> {
         set_global_alignment(self, g, alloc.align);
         llvm::set_initializer(g, v);
 
-        self.assume_dso_local(g, true);
+        if !(crate::jvm_jit::is_jvm_jit_active()
+            && attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL))
+        {
+            self.assume_dso_local(g, true);
+        }
 
         // Forward the allocation's mutability (picked by the const interner) to LLVM.
         if alloc.mutability.is_not() {

@@ -285,6 +285,10 @@ impl<'tcx> UsageMap<'tcx> {
         self.user_map.get(&item).map(|items| items.as_slice()).unwrap_or(&[])
     }
 
+    pub(crate) fn get_used_items(&self, item: MonoItem<'tcx>) -> &[MonoItem<'tcx>] {
+        self.used_map.get(&item).map(|items| items.as_slice()).unwrap_or(&[])
+    }
+
     /// Internally iterate over all inlined items used by `item`.
     pub(crate) fn for_each_inlined_used_item<F>(
         &self,
@@ -1080,6 +1084,14 @@ fn visit_instance_use<'tcx>(
     }
 }
 
+fn is_non_sysroot_crate(tcx: TyCtxt<'_>, krate: rustc_hir::def_id::CrateNum) -> bool {
+    let src = tcx.used_crate_source(krate);
+    let Some(path) = src.rlib.as_deref().or(src.dylib.as_deref()) else {
+        return false;
+    };
+    !tcx.sess.opts.sysroot.all_paths().any(|sp| path.starts_with(sp))
+}
+
 /// Returns `true` if we should codegen an instance in the local crate, or returns `false` if we
 /// can just link to the upstream crate and therefore don't need a mono item.
 fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
@@ -1105,12 +1117,26 @@ fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
         return true;
     }
 
-    if tcx.is_reachable_non_generic(def_id) || instance.upstream_monomorphization(tcx).is_some() {
+    let fast_jvm_exe = tcx.sess.opts.fast_jvm()
+        && tcx.crate_types().contains(&rustc_structures::CrateType::Executable)
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+        && is_non_sysroot_crate(tcx, def_id.krate);
+
+    if !fast_jvm_exe
+        && (tcx.is_reachable_non_generic(def_id)
+            || instance.upstream_monomorphization(tcx).is_some())
+    {
         // We can link to the item in question, no instance needed in this crate.
         return false;
     }
 
     if let DefKind::Static { .. } = tcx.def_kind(def_id) {
+        // In fast_jvm executables, upstream user .rlib crates skip AOT static emission,
+        // so any upstream static reachable from an AOT root (e.g. a custom #[global_allocator])
+        // is materialized locally into the single executable.
+        if fast_jvm_exe {
+            return true;
+        }
         // We cannot monomorphize statics from upstream crates.
         return false;
     }
@@ -1389,10 +1415,12 @@ fn collect_items_of_instance<'tcx>(
 
     // Always gather mentioned items. We try to avoid processing items that we have already added to
     // `used_items` above.
-    for item in body.mentioned_items() {
-        if !collector.used_mentioned_items.contains(&item.node) {
-            let item_mono = collector.monomorphize(item.node);
-            visit_mentioned_item(tcx, &item_mono, item.span, &mut mentioned_items);
+    if let Some(items) = &body.mentioned_items {
+        for item in items {
+            if !collector.used_mentioned_items.contains(&item.node) {
+                let item_mono = collector.monomorphize(item.node);
+                visit_mentioned_item(tcx, &item_mono, item.span, &mut mentioned_items);
+            }
         }
     }
 
@@ -1659,6 +1687,28 @@ impl<'v> RootCollector<'_, 'v> {
             }
             DefKind::Static { .. } => {
                 let def_id = id.owner_id.to_def_id();
+                if self.tcx.sess.opts.fast_jvm()
+                    && !self
+                        .tcx
+                        .crate_types()
+                        .contains(&rustc_structures::CrateType::ProcMacro)
+                    && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+                {
+                    let attrs = self.tcx.codegen_fn_attrs(def_id);
+                    if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+                        return;
+                    }
+                    let is_aot_exported = attrs.symbol_name.is_some()
+                        || attrs.flags.intersects(
+                            CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
+                                | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
+                                | CodegenFnAttrFlags::USED_COMPILER
+                                | CodegenFnAttrFlags::USED_LINKER,
+                        );
+                    if !is_aot_exported {
+                        return;
+                    }
+                }
                 debug!("RootCollector: ItemKind::Static({})", self.tcx.def_path_str(def_id));
                 self.output.push(dummy_spanned(MonoItem::Static(def_id)));
             }
@@ -1698,6 +1748,12 @@ impl<'v> RootCollector<'_, 'v> {
     }
 
     fn process_nested_body(&mut self, def_id: LocalDefId) {
+        if self.tcx.sess.opts.fast_jvm()
+            && !self.tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+            && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+        {
+            return;
+        }
         match self.tcx.def_kind(def_id) {
             DefKind::Closure => {
                 // for 'pub async fn foo(..)' also trying to monomorphize foo::{closure}
@@ -1770,6 +1826,22 @@ impl<'v> RootCollector<'_, 'v> {
                     && !self.tcx.is_intrinsic_that_must_be_overridden(def_id)
                 }
                 MonoItemCollectionStrategy::Lazy => {
+                    if self.tcx.sess.opts.fast_jvm()
+                        && !self
+                            .tcx
+                            .crate_types()
+                            .contains(&rustc_structures::CrateType::ProcMacro)
+                        && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+                    {
+                        let attrs = self.tcx.codegen_fn_attrs(def_id);
+                        return attrs.symbol_name.is_some()
+                            || attrs.flags.intersects(
+                                CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
+                                    | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
+                                    | CodegenFnAttrFlags::USED_COMPILER
+                                    | CodegenFnAttrFlags::USED_LINKER,
+                            );
+                    }
                     self.entry_fn.and_then(|(id, _)| id.as_local()) == Some(def_id)
                         || self.tcx.is_reachable_non_generic(def_id)
                         || {
@@ -1801,6 +1873,12 @@ impl<'v> RootCollector<'_, 'v> {
     /// the return type of `main`. This is not needed when
     /// the user writes their own `start` manually.
     fn push_extra_entry_roots(&mut self) {
+        if self.tcx.sess.opts.fast_jvm()
+            && !self.tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+            && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+        {
+            return;
+        }
         let Some((main_def_id, EntryFnType::Main { .. })) = self.entry_fn else {
             return;
         };

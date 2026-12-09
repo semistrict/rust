@@ -252,6 +252,19 @@ impl<'tcx> Instance<'tcx> {
             return None;
         }
 
+        // In fast release mode (without tiered JIT), share large/non-inline generics and drop
+        // glue across crates, but keep `#[inline]` generics local so callers can inline them.
+        // In fast JIT mode, share ALL upstream generics because Tier-1 inlines from bitcode.
+        if tcx.sess.opts.fast_release()
+            && !tcx.sess.opts.fast_jit()
+            && matches!(
+                tcx.codegen_fn_attrs(self.def_id()).inline,
+                rustc_attr_ir::InlineAttr::Hint | rustc_attr_ir::InlineAttr::Always
+            )
+        {
+            return None;
+        }
+
         // If this a non-generic instance, it cannot be a shared monomorphization.
         self.args.non_erasable_generics().next()?;
 

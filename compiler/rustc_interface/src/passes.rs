@@ -493,6 +493,10 @@ fn early_lint_checks(tcx: TyCtxt<'_>, (): ()) {
         }
     });
 
+    if sess.opts.fast_mode() {
+        return;
+    }
+
     let lint_store = unerased_lint_store(tcx.sess);
     rustc_lint::check_ast_node(
         sess,
@@ -1165,7 +1169,9 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
                     tcx.ensure_ok().proc_macro_decls_static(())
                 });
 
-                CStore::from_tcx(tcx).report_unused_deps(tcx);
+                if !sess.opts.fast_mode() {
+                    CStore::from_tcx(tcx).report_unused_deps(tcx);
+                }
             },
             &mut || {
                 tcx.ensure_ok().exportable_items(LOCAL_CRATE);
@@ -1178,9 +1184,18 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
         ]);
     });
 
-    sess.time("emit_ast_lowering_delayed_lints", || {
-        emit_delayed_lints(tcx);
-    });
+    if !sess.opts.fast_mode() {
+        sess.time("emit_ast_lowering_delayed_lints", || {
+            emit_delayed_lints(tcx);
+        });
+    }
+
+    let early_rmeta = use_early_rmeta(tcx);
+    if early_rmeta {
+        rustc_hir_analysis::check_crate_pre_metadata(tcx);
+        tcx.untracked().definitions.freeze();
+        return;
+    }
 
     rustc_hir_analysis::check_crate(tcx);
     // Freeze definitions as we don't add new ones at this point.
@@ -1190,6 +1205,23 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
     // This improves performance by allowing lock-free access to them.
     tcx.untracked().definitions.freeze();
 
+    run_mir_checking_and_tests(tcx);
+}
+
+fn use_early_rmeta(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.opts.fast_early_rmeta()
+        && !tcx.sess.opts.share_generics()
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+        && !tcx.features().rustc_attrs()
+}
+
+fn run_mir_checking_and_tests(tcx: TyCtxt<'_>) {
+    if tcx.sess.opts.fast_lazy_sig()
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+    {
+        return;
+    }
+    let sess = tcx.sess;
     sess.time("MIR_checking", || {
         tcx.par_hir_body_owners(|def_id| {
             if tcx.is_intrinsic_that_must_be_overridden(def_id) {
@@ -1211,11 +1243,14 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
                 }
             }
             tcx.ensure_ok().has_ffi_unwind_calls(def_id);
-            tcx.ensure_ok().check_liveness(def_id);
+            let fast_mode = tcx.sess.opts.fast_mode();
+            if !fast_mode {
+                tcx.ensure_ok().check_liveness(def_id);
+            }
 
             // If we need to codegen, ensure that we emit all errors from
-            // `mir_drops_elaborated_and_const_checked` now, to avoid discovering
-            // them later during codegen.
+            // `mir_drops_elaborated_and_const_checked` now on parallel threads,
+            // rather than forcing it serially during monomorphization collection.
             if tcx.sess.opts.output_types.should_codegen()
                 || tcx.hir_body_const_context(def_id).is_some()
             {
@@ -1237,6 +1272,17 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
     sess.time("abi_testing", || abi_test::test_abi(tcx));
 }
 
+pub fn finish_post_metadata_analysis(tcx: TyCtxt<'_>) {
+    if !use_early_rmeta(tcx) {
+        return;
+    }
+    rustc_hir_analysis::check_crate_post_metadata(tcx);
+    run_mir_checking_and_tests(tcx);
+    if let Some(guar) = tcx.sess.dcx().has_errors_excluding_lint_errors() {
+        guar.raise_fatal();
+    }
+}
+
 /// Runs the type-checking, region checking and other miscellaneous analysis
 /// passes on the crate.
 pub fn full_analysis(tcx: TyCtxt<'_>) {
@@ -1254,6 +1300,11 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
     // less serious and we're more likely to want to continue (#87337).
     if let Some(guar) = sess.dcx().has_errors_excluding_lint_errors() {
         guar.raise_fatal();
+    }
+
+    if sess.opts.fast_mode() {
+        tcx.ensure_ok().effective_visibilities(());
+        return;
     }
 
     sess.time("misc_checking_3", || {

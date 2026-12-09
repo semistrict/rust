@@ -783,7 +783,14 @@ impl<'tcx> EncodeContext<'tcx> {
                 },
 
                 stable_crate_id: tcx.stable_crate_id(LOCAL_CRATE),
-                required_panic_strategy: tcx.required_panic_strategy(LOCAL_CRATE),
+                required_panic_strategy: if tcx.sess.opts.fast_lazy_sig() {
+                    match tcx.sess.panic_strategy() {
+                        rustc_target::spec::PanicStrategy::Unwind => None,
+                        other => Some(other),
+                    }
+                } else {
+                    tcx.required_panic_strategy(LOCAL_CRATE)
+                },
                 panic_in_drop_strategy: tcx.sess.opts.unstable_opts.panic_in_drop,
                 edition: tcx.sess.edition(),
                 has_global_allocator: tcx.has_global_allocator(LOCAL_CRATE),
@@ -945,9 +952,16 @@ struct AnalyzeAttrState {
 /// visibility: this is a piece of data that can be computed once per defid, and not once per
 /// attribute. Some attributes would only be usable downstream if they are public.
 #[inline]
-fn analyze_attr(attr: &rustc_attr_ir::Attribute, state: &mut AnalyzeAttrState) -> bool {
+fn analyze_attr(
+    attr: &rustc_attr_ir::Attribute,
+    state: &mut AnalyzeAttrState,
+    fast_mode: bool,
+) -> bool {
     match attr {
         Attribute::Parsed(AttributeKind::DocComment { .. }) => {
+            if fast_mode {
+                return false;
+            }
             // We keep all doc comments reachable to rustdoc because they might be "imported" into
             // downstream crates if they use `#[doc(inline)]` to copy an item's documentation into
             // their own.
@@ -957,7 +971,7 @@ fn analyze_attr(attr: &rustc_attr_ir::Attribute, state: &mut AnalyzeAttrState) -
             if d.hidden.is_some() {
                 state.is_doc_hidden = true;
             }
-            true
+            !fast_mode
         }
         Attribute::Parsed(p) => p.encode_cross_crate() == EncodeCrossCrate::Yes,
         Attribute::Tool { .. } | Attribute::DeriveHelper(_) => true,
@@ -1173,18 +1187,55 @@ fn should_encode_stability(def_kind: DefKind) -> bool {
 /// const fn f() -> usize { 0 }
 /// pub struct S { pub a: [usize; f()] }
 /// ```
+fn is_body_internal_in_non_const_fn(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    let hir_id = tcx.local_def_id_to_hir_id(def_id);
+    let mut in_body_expr = false;
+    for (_, node) in tcx.hir_parent_iter(hir_id) {
+        if matches!(node, hir::Node::Expr(_) | hir::Node::Block(_) | hir::Node::Stmt(_)) {
+            in_body_expr = true;
+        }
+        if let hir::Node::Expr(hir::Expr { kind: hir::ExprKind::Closure(_), .. }) = node {
+            return true;
+        }
+        if let Some((owner_def_id, _)) = node.associated_body() {
+            if !in_body_expr {
+                return false;
+            }
+            match tcx.def_kind(owner_def_id) {
+                DefKind::Fn | DefKind::AssocFn => return !tcx.is_const_fn(owner_def_id.to_def_id()),
+                DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn should_encode_mir(
     tcx: TyCtxt<'_>,
     reachable_set: Option<&LocalDefIdSet>,
     def_id: LocalDefId,
 ) -> (bool, bool) {
-    assert_eq!(reachable_set.is_some(), tcx.sess.opts.output_types.should_codegen());
+    let fast_jvm = tcx.sess.opts.fast_jvm()
+        && !tcx.crate_types().contains(&CrateType::ProcMacro);
+    if !fast_jvm {
+        assert_eq!(reachable_set.is_some(), tcx.sess.opts.output_types.should_codegen());
+    }
 
     match tcx.def_kind(def_id) {
         // instance_mir uses mir_for_ctfe rather than optimized_mir for constructors
         DefKind::Ctor(_, _) => (true, false),
         // Constants
-        DefKind::AnonConst | DefKind::AssocConst | DefKind::Const => (true, false),
+        DefKind::AnonConst | DefKind::AssocConst | DefKind::Const => {
+            if tcx.sess.opts.fast_lazy_sig()
+                && tcx.def_kind(def_id) == DefKind::AnonConst
+                && is_body_internal_in_non_const_fn(tcx, def_id)
+            {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        }
         // Coroutines require optimized MIR to compute layout.
         DefKind::Closure if tcx.is_coroutine(def_id.to_def_id()) => (false, true),
         DefKind::SyntheticCoroutineBody => (false, true),
@@ -1193,7 +1244,8 @@ fn should_encode_mir(
             if tcx.is_intrinsic_that_must_be_overridden(def_id) {
                 return (false, false);
             }
-            let opt = tcx.sess.opts.unstable_opts.always_encode_mir
+            let opt = fast_jvm
+                || tcx.sess.opts.unstable_opts.always_encode_mir
                 || (reachable_set.is_some_and(|reachable_set| reachable_set.contains(&def_id))
                     && (tcx.generics_of(def_id).requires_monomorphization(tcx)
                         || tcx.cross_crate_inlinable(def_id)));
@@ -1300,10 +1352,25 @@ fn should_encode_type(tcx: TyCtxt<'_>, def_id: LocalDefId, def_kind: DefKind) ->
         | DefKind::Impl { .. }
         | DefKind::AssocFn
         | DefKind::AssocConst
-        | DefKind::Closure
         | DefKind::ConstParam
-        | DefKind::AnonConst
         | DefKind::SyntheticCoroutineBody => true,
+
+        DefKind::Closure => {
+            if tcx.sess.opts.fast_lazy_sig() {
+                tcx.is_coroutine(def_id.to_def_id())
+                    || !is_body_internal_in_non_const_fn(tcx, def_id)
+            } else {
+                true
+            }
+        }
+
+        DefKind::AnonConst => {
+            if tcx.sess.opts.fast_lazy_sig() {
+                !is_body_internal_in_non_const_fn(tcx, def_id)
+            } else {
+                true
+            }
+        }
 
         DefKind::OpaqueTy => {
             let origin = tcx.local_opaque_ty_origin(def_id);
@@ -1463,10 +1530,11 @@ impl<'tcx> EncodeContext<'tcx> {
             is_exported: tcx.effective_visibilities(()).is_exported(def_id),
             is_doc_hidden: false,
         };
+        let fast_mode = tcx.sess.opts.fast_mode();
         let attr_iter = tcx
             .hir_attrs(tcx.local_def_id_to_hir_id(def_id))
             .iter()
-            .filter(|attr| analyze_attr(*attr, &mut state));
+            .filter(|attr| analyze_attr(*attr, &mut state, fast_mode));
 
         self.table_writer().attributes(def_id, attr_iter);
 
@@ -1643,6 +1711,17 @@ impl<'tcx> EncodeContext<'tcx> {
                 self.table_writer().coroutine_kind(local_id, coroutine_kind);
             }
             if def_kind == DefKind::Closure
+                && (!tcx.sess.opts.fast_lazy_sig()
+                    || matches!(
+                        tcx.hir_node_by_def_id(local_id),
+                        hir::Node::Expr(hir::Expr {
+                            kind: hir::ExprKind::Closure(hir::Closure {
+                                kind: hir::ClosureKind::CoroutineClosure(_),
+                                ..
+                            }),
+                            ..
+                        })
+                    ))
                 && tcx.type_of(def_id).skip_binder().is_coroutine_closure()
             {
                 let coroutine_for_closure = tcx.coroutine_for_closure(def_id);
@@ -1661,7 +1740,10 @@ impl<'tcx> EncodeContext<'tcx> {
                 }
             }
             if let DefKind::Static { .. } = def_kind {
-                if !tcx.is_foreign_item(def_id) {
+                if !tcx.is_foreign_item(def_id)
+                    && !(tcx.sess.opts.fast_lazy_sig()
+                        && is_body_internal_in_non_const_fn(tcx, local_id))
+                {
                     match tcx.eval_static_initializer(def_id) {
                         Ok(data) => {
                             self.table_writer().eval_static_initializer(local_id, data);
@@ -1942,15 +2024,35 @@ impl<'tcx> EncodeContext<'tcx> {
         }
 
         let tcx = self.tcx;
-        // skip reachable_set calculation when not doing codegen. It is only used when checking
-        // whether something could be monomorphized downstream
-        let reachable_set =
-            tcx.sess.opts.output_types.should_codegen().then(|| tcx.reachable_set(()));
+        // skip reachable_set calculation when not doing codegen (or in fast_jvm mode).
+        let fast_jvm = tcx.sess.opts.fast_jvm()
+            && !tcx.crate_types().contains(&CrateType::ProcMacro);
+        let reachable_set = (!fast_jvm && tcx.sess.opts.output_types.should_codegen())
+            .then(|| tcx.reachable_set(()));
 
-        let keys_and_jobs = tcx.mir_keys(()).iter().filter_map(|&def_id| {
-            let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);
-            if encode_const || encode_opt { Some((def_id, encode_const, encode_opt)) } else { None }
-        });
+        let keys_and_jobs: Vec<_> = tcx
+            .mir_keys(())
+            .iter()
+            .filter_map(|&def_id| {
+                let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);
+                if encode_const || encode_opt { Some((def_id, encode_const, encode_opt)) } else { None }
+            })
+            .collect();
+        if fast_jvm {
+            // Compute MIR (and lazy typeck if lazy_sig skipped it) in parallel across worker
+            // threads before serializing into .rmeta!
+            rustc_data_structures::sync::par_for_each_in(
+                keys_and_jobs.as_slice(),
+                |&(def_id, encode_const, encode_opt)| {
+                    if encode_opt {
+                        let _ = tcx.optimized_mir(def_id);
+                    }
+                    if encode_const {
+                        let _ = tcx.mir_for_ctfe(def_id);
+                    }
+                },
+            );
+        }
         for (def_id, encode_const, encode_opt) in keys_and_jobs {
             debug_assert!(encode_const || encode_opt);
 
@@ -2015,6 +2117,7 @@ impl<'tcx> EncodeContext<'tcx> {
         if tcx.sess.opts.output_types.should_codegen()
             && tcx.sess.opts.optimize != OptLevel::No
             && tcx.sess.opts.incremental.is_none()
+            && !tcx.sess.opts.fast_mode()
         {
             for &local_def_id in tcx.mir_keys(()) {
                 if let DefKind::AssocFn | DefKind::Fn = tcx.def_kind(local_def_id) {
@@ -2485,12 +2588,14 @@ fn prefetch_mir(tcx: TyCtxt<'_>) {
         return;
     }
 
-    let reachable_set = tcx.reachable_set(());
+    let fast_jvm = tcx.sess.opts.fast_jvm()
+        && !tcx.crate_types().contains(&CrateType::ProcMacro);
+    let reachable_set = (!fast_jvm).then(|| tcx.reachable_set(()));
     par_for_each_in(tcx.mir_keys(()).as_slice(), |&def_id| {
         if tcx.is_trivial_const(def_id) {
             return;
         }
-        let (encode_const, encode_opt) = should_encode_mir(tcx, Some(reachable_set), def_id);
+        let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);
 
         if encode_const {
             tcx.ensure_done().mir_for_ctfe(def_id);
@@ -2741,7 +2846,13 @@ fn with_encode_metadata_header(
     if metadata_crate_hash {
         // Fold in inputs that are not part of the encoded metadata bytes, reduced to a single
         // fingerprint via the stable hasher and then mixed into the byte digest.
-        let hir_body_hash = compute_hir_hash(tcx);
+        // In fast mode, skip walking the entire HIR tree just to compute the supplement;
+        // dep_tracking_hash + full metadata bytes already uniquely fingerprint the crate.
+        let hir_body_hash = if tcx.sess.opts.fast_mode() {
+            Fingerprint::ZERO
+        } else {
+            compute_hir_hash(tcx)
+        };
         let supplement: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
             let mut hasher = StableHasher::new();
             // Add dep_tracking_hash to ensure the SVH changes when any tracked flag changes.

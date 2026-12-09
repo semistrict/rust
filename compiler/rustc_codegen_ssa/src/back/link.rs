@@ -3113,6 +3113,34 @@ fn linker_with_args(
         link_output_kind,
     );
 
+    if sess.opts.fast_jit()
+        && sess.target.binary_format == BinaryFormat::Elf
+        && matches!(crate_type, CrateType::Executable | CrateType::Dylib | CrateType::Cdylib)
+    {
+        let shim_obj = sess.target_tlib_path.dir.join("rustc_fast_jit_shim.o");
+        if shim_obj.exists() {
+            cmd.add_object(&shim_obj);
+            cmd.link_dylib_by_name("dl", false, true);
+            cmd.link_dylib_by_name("pthread", false, true);
+        }
+    }
+
+    if sess.opts.fast_jvm()
+        && sess.target.binary_format == BinaryFormat::Elf
+        && crate_type == CrateType::Executable
+    {
+        let launcher_obj = sess.target_tlib_path.dir.join("rustc_fast_jvm_launcher.o");
+        if launcher_obj.exists() {
+            cmd.add_object(&launcher_obj);
+            cmd.link_arg("--export-dynamic");
+            cmd.link_arg("--no-gc-sections");
+            cmd.link_arg("--allow-multiple-definition");
+            cmd.link_dylib_by_name("dl", false, true);
+            cmd.link_dylib_by_name("pthread", false, true);
+            write_jvm_manifest(sess, out_filename);
+        }
+    }
+
     // Raw-dylibs from all crates.
     let raw_dylib_dir = tmpdir.join("raw-dylibs");
     if sess.target.binary_format == BinaryFormat::Elf {
@@ -3368,7 +3396,9 @@ fn add_order_independent_options(
         // sections to ensure we have all the data for PGO.
         let keep_metadata =
             crate_type == CrateType::Dylib || sess.opts.cg.profile_generate.enabled();
-        cmd.gc_sections(keep_metadata);
+        if !sess.opts.fast_mode() {
+            cmd.gc_sections(keep_metadata);
+        }
     }
 
     cmd.set_output_kind(link_output_kind, crate_type, out_filename);
@@ -3376,7 +3406,9 @@ fn add_order_independent_options(
     add_relro_args(cmd, sess);
 
     // Pass optimization flags down to the linker.
-    cmd.optimize();
+    if !sess.opts.fast_mode() {
+        cmd.optimize();
+    }
 
     // Gather the set of NatVis files, if any, and write them out to a temp directory.
     let natvis_visualizers = collect_natvis_visualizers(
@@ -3505,7 +3537,9 @@ fn add_native_libs_from_crate(
             NativeLibKind::Static { bundle, whole_archive, .. } => {
                 if link_static {
                     let bundle = bundle.unwrap_or(true);
-                    let whole_archive = whole_archive == Some(true);
+                    let whole_archive = whole_archive == Some(true)
+                        || (sess.opts.fast_jvm()
+                            && crate_info.crate_types.contains(&CrateType::Executable));
                     if bundle && cnum != LOCAL_CRATE {
                         if let Some(filename) = bundled_filenames.get(i).copied().flatten() {
                             // If rlib contains native libs as archives, they are unpacked to tmpdir.
@@ -3790,8 +3824,11 @@ fn add_static_crate(
     let src = &crate_info.used_crate_source[&cnum];
     let cratepath = src.rlib.as_ref().unwrap();
 
+    let whole = sess.opts.fast_jvm()
+        && crate_info.crate_types.contains(&CrateType::Executable)
+        && crate_info.compiler_builtins != Some(cnum);
     let mut link_upstream =
-        |path: &Path| cmd.link_staticlib_by_path(&rehome_lib_path(sess, path), false);
+        |path: &Path| cmd.link_staticlib_by_path(&rehome_lib_path(sess, path), whole);
 
     if !are_upstream_rust_objects_already_included(sess) || ignored_for_lto(sess, crate_info, cnum)
     {
@@ -4279,4 +4316,98 @@ fn warn_if_linked_with_gold(sess: &Session, path: &Path) -> Result<(), Box<dyn s
         warn.emit();
     }
     Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_jvm_manifest(sess: &Session, out_filename: &Path) {
+    let abs_out = if out_filename.is_absolute() {
+        out_filename.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(out_filename)
+    };
+    let manifest_path = PathBuf::from(format!("{}.jit.json", abs_out.display()));
+
+    // Find librustc_driver-*.so under <sysroot>/lib
+    let mut driver_so = String::new();
+    let lib_dir = sess.opts.sysroot.path().join("lib");
+    if let Ok(entries) = fs::read_dir(&lib_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("librustc_driver-") && s.ends_with(".so") {
+                driver_so = entry.path().display().to_string();
+                break;
+            }
+        }
+    }
+    let rt_so = sess.target_tlib_path.dir.join("librustc_fast_jvm_rt.so");
+    let cwd = std::env::current_dir().unwrap_or_default();
+
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args().skip(1) {
+        args.push(a);
+    }
+
+    let mut envs: Vec<(String, String)> = Vec::new();
+    for (k, v) in std::env::vars() {
+        if k.starts_with("CARGO_")
+            || k == "OUT_DIR"
+            || k == "OPT_LEVEL"
+            || k == "TARGET"
+            || k == "HOST"
+            || k == "PROFILE"
+            || k == "DEP_LINKS"
+            || k.starts_with("DEP_")
+        {
+            envs.push((k, v));
+        }
+    }
+
+    let mut json = String::with_capacity(4096);
+    json.push_str("{\n");
+    json.push_str(&format!("  \"driver_so\": {},\n", json_escape(&driver_so)));
+    json.push_str(&format!("  \"rt_so\": {},\n", json_escape(&rt_so.to_string_lossy())));
+    json.push_str(&format!("  \"cwd\": {},\n", json_escape(&cwd.to_string_lossy())));
+    json.push_str("  \"args\": [\n");
+    for (i, a) in args.iter().enumerate() {
+        json.push_str("    ");
+        json.push_str(&json_escape(a));
+        if i + 1 < args.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str("  ],\n");
+    json.push_str("  \"env\": [\n");
+    for (i, (k, v)) in envs.iter().enumerate() {
+        json.push_str("    [");
+        json.push_str(&json_escape(k));
+        json.push_str(", ");
+        json.push_str(&json_escape(v));
+        json.push(']');
+        if i + 1 < envs.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str("  ]\n");
+    json.push_str("}\n");
+
+    let _ = fs::write(&manifest_path, json);
 }

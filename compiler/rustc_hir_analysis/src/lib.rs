@@ -153,13 +153,71 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
 
         let _: R = tcx.ensure_result().check_type_wf(());
 
-        for &trait_def_id in tcx.all_local_trait_impls(()).keys() {
-            let _: R = tcx.ensure_result().coherent_trait(trait_def_id);
+        if tcx.sess.opts.fast_mode() {
+            let trait_def_ids: Vec<_> = tcx.all_local_trait_impls(()).keys().copied().collect();
+            rustc_data_structures::sync::par_for_each_in(
+                trait_def_ids.as_slice(),
+                |&trait_def_id| {
+                    let _: R = tcx.ensure_result().coherent_trait(trait_def_id);
+                },
+            );
+        } else {
+            for &trait_def_id in tcx.all_local_trait_impls(()).keys() {
+                let _: R = tcx.ensure_result().coherent_trait(trait_def_id);
+            }
         }
         // these queries are executed for side-effects (error reporting):
         let _: R = tcx.ensure_result().crate_inherent_impls_validity_check(());
         let _: R = tcx.ensure_result().crate_inherent_impls_overlap_check(());
     });
+
+    let lazy_sig = tcx.sess.opts.fast_lazy_sig()
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro);
+
+    if lazy_sig {
+        tcx.par_hir_body_owners(|item_def_id| {
+            let def_kind = tcx.def_kind(item_def_id);
+            match def_kind {
+                DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst => {
+                    tcx.ensure_ok().typeck(item_def_id);
+                }
+                DefKind::Closure
+                    if matches!(
+                        tcx.hir_node_by_def_id(item_def_id),
+                        hir::Node::Expr(hir::Expr {
+                            kind: hir::ExprKind::Closure(hir::Closure {
+                                kind: hir::ClosureKind::CoroutineClosure(_),
+                                ..
+                            }),
+                            ..
+                        })
+                    ) =>
+                {
+                    let root = tcx.typeck_root_def_id(item_def_id.to_def_id()).expect_local();
+                    tcx.ensure_ok().typeck(root);
+                }
+                _ => {}
+            }
+        });
+        tcx.par_hir_body_owners(|item_def_id| {
+            if tcx.def_kind(item_def_id) == DefKind::Closure
+                && matches!(
+                    tcx.hir_node_by_def_id(item_def_id),
+                    hir::Node::Expr(hir::Expr {
+                        kind: hir::ExprKind::Closure(hir::Closure {
+                            kind: hir::ClosureKind::CoroutineClosure(_),
+                            ..
+                        }),
+                        ..
+                    })
+                )
+                && tcx.needs_coroutine_by_move_body_def_id(item_def_id.to_def_id())
+            {
+                tcx.ensure_done().coroutine_by_move_body_def_id(item_def_id);
+            }
+        });
+        return;
+    }
 
     tcx.par_hir_body_owners(|item_def_id| {
         let def_kind = tcx.def_kind(item_def_id);
@@ -221,7 +279,112 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
         });
     }
 
-    tcx.ensure_ok().check_unused_traits(());
+    if !tcx.sess.opts.fast_mode() {
+        tcx.ensure_ok().check_unused_traits(());
+    }
+}
+
+/// Fast-mode pre-metadata subset of `check_crate`: runs item WF + typeck + const eval
+/// (everything that can feed `type_of` or create DefIds) so `.rmeta` can be emitted before
+/// coherence checking and MIR checking.
+pub fn check_crate_pre_metadata(tcx: TyCtxt<'_>) {
+    let _prof_timer = tcx.sess.timer("type_check_crate_pre_metadata");
+
+    type R = Result<(), ErrorGuaranteed>;
+    let _: R = tcx.ensure_result().check_type_wf(());
+
+    let lazy_sig = tcx.sess.opts.fast_lazy_sig()
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro);
+
+    if lazy_sig {
+        tcx.par_hir_body_owners(|item_def_id| {
+            let def_kind = tcx.def_kind(item_def_id);
+            match def_kind {
+                DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst => {
+                    tcx.ensure_ok().typeck(item_def_id);
+                }
+                DefKind::Closure
+                    if matches!(
+                        tcx.hir_node_by_def_id(item_def_id),
+                        hir::Node::Expr(hir::Expr {
+                            kind: hir::ExprKind::Closure(hir::Closure {
+                                kind: hir::ClosureKind::CoroutineClosure(_),
+                                ..
+                            }),
+                            ..
+                        })
+                    ) =>
+                {
+                    let root = tcx.typeck_root_def_id(item_def_id.to_def_id()).expect_local();
+                    tcx.ensure_ok().typeck(root);
+                }
+                _ => {}
+            }
+        });
+        tcx.par_hir_body_owners(|item_def_id| {
+            if tcx.def_kind(item_def_id) == DefKind::Closure
+                && matches!(
+                    tcx.hir_node_by_def_id(item_def_id),
+                    hir::Node::Expr(hir::Expr {
+                        kind: hir::ExprKind::Closure(hir::Closure {
+                            kind: hir::ClosureKind::CoroutineClosure(_),
+                            ..
+                        }),
+                        ..
+                    })
+                )
+                && tcx.needs_coroutine_by_move_body_def_id(item_def_id.to_def_id())
+            {
+                tcx.ensure_done().coroutine_by_move_body_def_id(item_def_id);
+            }
+        });
+        return;
+    }
+
+    tcx.par_hir_body_owners(|item_def_id| {
+        let def_kind = tcx.def_kind(item_def_id);
+        match def_kind {
+            DefKind::Static { .. } => {
+                tcx.ensure_ok().eval_static_initializer(item_def_id);
+                check::maybe_check_static_with_link_section(tcx, item_def_id);
+            }
+            DefKind::Const if !tcx.generics_of(item_def_id).own_requires_monomorphization() => {
+                let instance = ty::Instance::new_raw(item_def_id.into(), ty::GenericArgs::empty());
+                let cid = GlobalId { instance, promoted: None };
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                tcx.ensure_ok().eval_to_const_value_raw(typing_env.as_query_input(cid));
+            }
+            _ => (),
+        }
+        if !(def_kind == DefKind::AnonConst
+            && tcx.anon_const_kind(item_def_id) != ty::AnonConstKind::NonTypeSystemInline
+            || tcx.is_typeck_child(item_def_id.to_def_id()))
+        {
+            tcx.ensure_ok().typeck(item_def_id);
+        }
+    });
+
+    tcx.par_hir_body_owners(|item_def_id| {
+        if tcx.needs_coroutine_by_move_body_def_id(item_def_id.to_def_id()) {
+            tcx.ensure_done().coroutine_by_move_body_def_id(item_def_id);
+        }
+    });
+}
+
+/// Fast-mode post-metadata remainder of `check_crate`: runs coherence checks after `.rmeta`
+/// has already unblocked downstream crates.
+pub fn check_crate_post_metadata(tcx: TyCtxt<'_>) {
+    let _prof_timer = tcx.sess.timer("type_check_crate_post_metadata");
+
+    tcx.sess.time("coherence_checking", || {
+        type R = Result<(), ErrorGuaranteed>;
+        let trait_def_ids: Vec<_> = tcx.all_local_trait_impls(()).keys().copied().collect();
+        rustc_data_structures::sync::par_for_each_in(trait_def_ids.as_slice(), |&trait_def_id| {
+            let _: R = tcx.ensure_result().coherent_trait(trait_def_id);
+        });
+        let _: R = tcx.ensure_result().crate_inherent_impls_validity_check(());
+        let _: R = tcx.ensure_result().crate_inherent_impls_overlap_check(());
+    });
 }
 
 /// Lower a [`hir::Ty`] to a [`Ty`].

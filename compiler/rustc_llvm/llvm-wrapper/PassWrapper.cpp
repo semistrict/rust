@@ -38,9 +38,11 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/IPO/FatLTOCleanup.h"
 #include "llvm/Transforms/IPO/FunctionImport.h"
+#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/IPO/Internalize.h"
 #include "llvm/Transforms/IPO/LowerTypeTests.h"
 #include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/DataFlowSanitizer.h"
 #include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
@@ -49,6 +51,9 @@
 #include "llvm/Transforms/Instrumentation/RealtimeSanitizer.h"
 #include "llvm/Transforms/Instrumentation/ThreadSanitizer.h"
 #include "llvm/Transforms/Scalar/AnnotationRemarks.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #if LLVM_VERSION_GE(23, 0)
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #endif
@@ -590,6 +595,83 @@ extern "C" LLVMRustResult LLVMRustWriteOutputFile(
   return LLVMRustResult::Success;
 }
 
+extern "C" LLVMRustResult LLVMRustCompileModuleToBuffer(
+    LLVMTargetMachineRef Target, LLVMModuleRef M, bool VerifyIR,
+    bool DisableSimplifyLibCalls, LLVMRustTpdeOptions TpdeOptions,
+    uint8_t **OutBuf, size_t *OutLen) {
+  *OutBuf = nullptr;
+  *OutLen = 0;
+
+  llvm::SmallVector<char, 0> ObjBuf;
+  llvm::raw_svector_ostream ObjOS(ObjBuf);
+  auto FileType = CodeGenFileType::ObjectFile;
+
+  bool CompiledWithTpde = false;
+  if (TpdeOptions.mode != LLVMRustTpdeMode::None && TpdeOptions.plugin) {
+    llvm::PassPluginLibraryInfo plugin = TpdeOptions.plugin();
+#if LLVM_VERSION_GE(24, 0)
+    if (plugin.PreCodeGenCallback(*unwrap(Target), *unwrap(M), ObjOS,
+                                  /*DwoOS=*/nullptr, FileType, !VerifyIR,
+                                  DisableSimplifyLibCalls, /*MSI=*/nullptr,
+                                  vfs::getRealFileSystem())) {
+#else
+    if (plugin.PreCodeGenCallback(*unwrap(M), *unwrap(Target), FileType, ObjOS)) {
+#endif
+      CompiledWithTpde = true;
+    } else if (TpdeOptions.mode == LLVMRustTpdeMode::Only) {
+      LLVMRustSetLastError("TPDE failed to compile module to buffer");
+      return LLVMRustResult::Failure;
+    } else {
+      ObjBuf.clear();
+    }
+  }
+
+  if (!CompiledWithTpde) {
+#if LLVM_VERSION_GE(24, 0)
+    Error CodeGenError =
+        runCodeGenPipeline(*unwrap(Target), *unwrap(M), ObjOS, /*DwoOS=*/nullptr,
+                           FileType, !VerifyIR, DisableSimplifyLibCalls);
+    if (CodeGenError) {
+      consumeError(std::move(CodeGenError));
+      return LLVMRustResult::Failure;
+    }
+#else
+    std::unique_ptr<llvm::legacy::PassManager> PM =
+        std::make_unique<llvm::legacy::PassManager>();
+    PM->add(createTargetTransformInfoWrapperPass(
+        unwrap(Target)->getTargetIRAnalysis()));
+    auto TargetTriple = Triple(unwrap(M)->getTargetTriple());
+    TargetOptions *Options = &unwrap(Target)->Options;
+    auto TLII = TargetLibraryInfoImpl(TargetTriple);
+    if (DisableSimplifyLibCalls)
+      TLII.disableAllFunctions();
+    PM->add(new TargetLibraryInfoWrapperPass(TLII));
+    PM->add(new RuntimeLibraryInfoWrapper(
+        TargetTriple, Options->ExceptionModel, Options->FloatABIType,
+        Options->EABIVersion, Options->MCOptions.ABIName, Options->VecLib));
+    unwrap(Target)->addPassesToEmitFile(*PM, ObjOS, nullptr, FileType, !VerifyIR);
+    PM->run(*unwrap(M));
+    PM.reset();
+#endif
+  }
+
+  if (ObjBuf.empty()) {
+    return LLVMRustResult::Failure;
+  }
+  uint8_t *Copy = static_cast<uint8_t *>(std::malloc(ObjBuf.size()));
+  if (!Copy) {
+    return LLVMRustResult::Failure;
+  }
+  std::memcpy(Copy, ObjBuf.data(), ObjBuf.size());
+  *OutBuf = Copy;
+  *OutLen = ObjBuf.size();
+  return LLVMRustResult::Success;
+}
+
+extern "C" void LLVMRustFreeBuffer(uint8_t *Buf) {
+  std::free(Buf);
+}
+
 extern "C" typedef void (*LLVMRustSelfProfileBeforePassCallback)(
     void *,        // LlvmSelfProfiler
     const char *,  // pass name
@@ -981,8 +1063,34 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     OptimizerLastEPCallbacks.push_back([&](ModulePassManager &MPM,
                                            OptimizationLevel Level,
                                            ThinOrFullLTOPhase Phase) {
-      if (auto Err = PB.parsePassPipeline(
-              MPM, StringRef(ExtraPasses, ExtraPassesLen))) {
+      StringRef ExtraStr(ExtraPasses, ExtraPassesLen);
+      if (ExtraStr == "__rustc_fast_tpde" || ExtraStr == "__rustc_fast_tpde_ic") {
+        bool WithIC = (ExtraStr == "__rustc_fast_tpde_ic");
+        // Linear-time O(N) mid-end tailored for TPDE codegen:
+        // 1. Pre-inline SROA + SimplifyCFG to promote Rust stack allocas cheaply.
+        FunctionPassManager PreFPM;
+        PreFPM.addPass(SROAPass(SROAOptions::ModifyCFG));
+        PreFPM.addPass(SimplifyCFGPass());
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(PreFPM)));
+
+        // 2. O1-budget CGSCC inliner (Threshold=45, Hint=75) + bottom-up cleanup.
+        InlineParams IP = getInlineParams(45);
+        IP.HintThreshold = 75;
+        ModuleInlinerWrapperPass MIWP(IP, /*MandatoryFirst=*/true);
+        FunctionPassManager PostFPM;
+        PostFPM.addPass(SROAPass(SROAOptions::ModifyCFG));
+        PostFPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/false));
+        if (WithIC) {
+          PostFPM.addPass(
+              InstCombinePass(InstCombineOptions().setMaxIterations(1)));
+        }
+        PostFPM.addPass(SimplifyCFGPass());
+        MIWP.getPM().addPass(
+            createCGSCCToFunctionPassAdaptor(std::move(PostFPM)));
+        MPM.addPass(std::move(MIWP));
+        return;
+      }
+      if (auto Err = PB.parsePassPipeline(MPM, ExtraStr)) {
         std::string ErrMsg = toString(std::move(Err));
         LLVMRustSetLastError(ErrMsg.c_str());
         AddingExtraPassesFailed = true;

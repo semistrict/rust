@@ -199,6 +199,21 @@ fn exported_non_generic_symbols_provider_local<'tcx>(
         return &[];
     }
 
+    if tcx.sess.opts.fast_jvm() && !tcx.crate_types().contains(&CrateType::ProcMacro) {
+        let mono_items = &tcx.collect_and_partition_mono_items(()).all_mono_items;
+        let full = exported_non_generic_symbols_helper(tcx);
+        let filtered: Vec<_> = full
+            .iter()
+            .copied()
+            .filter(|(sym, _)| match sym {
+                ExportedSymbol::NonGeneric(def_id) => mono_items.contains(def_id),
+                ExportedSymbol::ThreadLocalShim(def_id) => mono_items.contains(def_id),
+                _ => true,
+            })
+            .collect();
+        return tcx.arena.alloc_from_iter(filtered);
+    }
+
     exported_non_generic_symbols_helper(tcx)
 }
 

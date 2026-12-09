@@ -703,7 +703,7 @@ impl<'a> ArArchiveBuilder<'a> {
         let archive_tmpfile = File::create_new(&archive_tmpfile_path)
             .map_err(|err| io_error_context("couldn't create the temp file", err))?;
 
-        let mut archive_tmpfile = BufWriter::new(archive_tmpfile);
+        let mut archive_tmpfile = BufWriter::with_capacity(1024 * 1024, archive_tmpfile);
         write_archive_to_stream(
             &mut archive_tmpfile,
             &entries,

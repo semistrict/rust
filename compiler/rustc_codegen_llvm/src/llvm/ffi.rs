@@ -890,6 +890,7 @@ unsafe extern "C" {
     // Create and destroy contexts.
     pub(crate) fn LLVMContextCreate() -> ptr::NonNull<ContextRaw>;
     pub(crate) fn LLVMContextDispose(C: ptr::NonNull<ContextRaw>);
+    pub(crate) fn LLVMDisposeModule(M: ptr::NonNull<ModuleRaw>);
     pub(crate) fn LLVMContextSetDiscardValueNames<'ll>(C: Context<'ll>, Discard: Bool);
     pub(crate) fn LLVMGetMDKindIDInContext<'ll>(
         C: Context<'ll>,
@@ -2458,6 +2459,12 @@ unsafe extern "C" {
     pub(crate) fn LLVMRustTargetHasMnemonic(T: &TargetMachine, s: *const c_char) -> bool;
 
     pub(crate) fn LLVMRustPrintTargetCPUs(TM: &TargetMachine, OutStr: &RustString);
+    pub(crate) fn LLVMRustPrepareJitOsr<'ll>(M: Module<'ll>, call_threshold: u32, osr_threshold: u32);
+    pub(crate) fn LLVMRustPrepareJitOsrJvm<'ll>(
+        M: Module<'ll>,
+        call_threshold: u32,
+        osr_threshold: u32,
+    );
     pub(crate) fn LLVMRustGetTargetFeaturesCount(T: &TargetMachine) -> size_t;
     pub(crate) fn LLVMRustGetTargetFeature(
         T: &TargetMachine,
@@ -2520,6 +2527,18 @@ unsafe extern "C" {
         DisableSimplifyLibCalls: bool,
         TpdeOptions: LLVMRustTpdeOptions,
     ) -> LLVMRustResult;
+
+    pub(crate) fn LLVMRustCompileModuleToBuffer<'a, 'll>(
+        T: &'a TargetMachine,
+        M: Module<'ll>,
+        VerifyIR: bool,
+        DisableSimplifyLibCalls: bool,
+        TpdeOptions: LLVMRustTpdeOptions,
+        OutBuf: *mut *mut u8,
+        OutLen: *mut usize,
+    ) -> LLVMRustResult;
+
+    pub(crate) fn LLVMRustFreeBuffer(Buf: *mut u8);
     pub(crate) fn LLVMRustOptimize<'ll>(
         M: Module<'ll>,
         TM: &'ll TargetMachine,
