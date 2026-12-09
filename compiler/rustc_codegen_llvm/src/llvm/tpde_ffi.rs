@@ -69,6 +69,24 @@ impl TpdeWrapper {
         Ok(wrapper)
     }
 
+    /// Softly initialize TpdeWrapper: if `tpde-plugin` is found, enable `Try` mode;
+    /// otherwise silently fall back to disabled mode.
+    pub(crate) fn get_or_init_soft(
+        sysroot: &rustc_session::config::Sysroot,
+    ) -> &'static Self {
+        TPDE_INSTANCE.get_or_init(|| {
+            Self::call_dynamic(sysroot, &config::LlvmTpde::Try).unwrap_or_else(|e| {
+                if std::env::var("RUSTC_FAST_LAZY_JIT_STATS").as_deref() == Ok("1") {
+                    eprintln!("[rustc-jit] tpde load failed: {e:?}");
+                }
+                Self {
+                    options: LLVMRustTpdeOptions { mode: LLVMRustTpdeMode::None, plugin: None },
+                    _lib: None,
+                }
+            })
+        })
+    }
+
     /// Get the TpdeWrapper instance. Panics if not initialized.
     pub(crate) fn get_instance() -> &'static Self {
         TPDE_INSTANCE
@@ -78,6 +96,14 @@ impl TpdeWrapper {
 
     pub(crate) fn options(&self) -> &LLVMRustTpdeOptions {
         &self.options
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        !matches!(self.options.mode, LLVMRustTpdeMode::None)
+    }
+
+    pub(crate) fn options_disabled() -> LLVMRustTpdeOptions {
+        LLVMRustTpdeOptions { mode: LLVMRustTpdeMode::None, plugin: None }
     }
 
     fn call_dynamic(

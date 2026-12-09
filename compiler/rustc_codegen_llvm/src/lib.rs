@@ -36,6 +36,7 @@ mod debuginfo;
 mod declare;
 mod diagnostics;
 mod intrinsic;
+mod lazy_jit;
 mod llvm;
 mod llvm_util;
 mod macros;

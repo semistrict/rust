@@ -101,7 +101,7 @@ use std::path::{Path, PathBuf};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::either::Either;
-use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_data_structures::sync::par_join;
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir::def::DefKind;
@@ -194,12 +194,213 @@ fn partition<'tcx>(
     codegen_units
 }
 
+fn mir_has_loop<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> bool {
+    if !matches!(instance.def, InstanceKind::Item(_)) {
+        return false;
+    }
+    let body = tcx.instance_mir(instance.def);
+    let num_bbs = body.basic_blocks.len();
+    if num_bbs <= 1 {
+        return num_bbs == 1
+            && body.basic_blocks[rustc_middle::mir::START_BLOCK]
+                .terminator
+                .successors()
+                .any(|s| s == rustc_middle::mir::START_BLOCK);
+    }
+    // 0 = unvisited, 1 = on DFS stack, 2 = finished
+    let mut state = vec![0u8; num_bbs];
+    let mut stack: Vec<(rustc_middle::mir::BasicBlock, bool)> = Vec::with_capacity(16);
+    stack.push((rustc_middle::mir::START_BLOCK, false));
+    while let Some((bb, exiting)) = stack.pop() {
+        let idx = bb.as_usize();
+        if exiting {
+            state[idx] = 2;
+            continue;
+        }
+        if state[idx] != 0 {
+            continue;
+        }
+        if body.basic_blocks[bb].is_cleanup {
+            state[idx] = 2;
+            continue;
+        }
+        state[idx] = 1;
+        stack.push((bb, true));
+        for succ in body.basic_blocks[bb].terminator.successors() {
+            let sidx = succ.as_usize();
+            if body.basic_blocks[succ].is_cleanup {
+                continue;
+            }
+            if state[sidx] == 1 {
+                return true;
+            }
+            if state[sidx] == 0 {
+                stack.push((succ, false));
+            }
+        }
+    }
+    false
+}
+
+fn compute_hot_mono_items<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    mono_items: &[MonoItem<'tcx>],
+) -> FxHashSet<MonoItem<'tcx>> {
+    let mut hot = FxHashSet::default();
+    if std::env::var("RUSTC_FAST_ALL_COLD").as_deref() == Ok("1") {
+        return hot;
+    }
+    let all_hot = std::env::var("RUSTC_FAST_ALL_HOT").as_deref() == Ok("1");
+
+    let mut root_fns: Vec<MonoItem<'tcx>> = Vec::new();
+    let mut fn_to_idx: FxHashMap<MonoItem<'tcx>, usize> = FxHashMap::default();
+    for &item in mono_items {
+        if matches!(item.instantiation_mode(cx.tcx), InstantiationMode::GloballyShared { .. })
+            && let MonoItem::Fn(instance) = item
+        {
+            if all_hot {
+                hot.insert(item);
+                continue;
+            }
+            if !matches!(instance.def, InstanceKind::Item(_))
+                || cx
+                    .tcx
+                    .codegen_instance_attrs(instance.def)
+                    .flags
+                    .contains(CodegenFnAttrFlags::COLD)
+            {
+                continue;
+            }
+            let idx = root_fns.len();
+            root_fns.push(item);
+            fn_to_idx.insert(item, idx);
+        }
+    }
+    if all_hot || root_fns.is_empty() {
+        return hot;
+    }
+
+    // 1. Mark all functions with a MIR loop (backedge in non-cleanup CFG).
+    for &item in &root_fns {
+        if let MonoItem::Fn(instance) = item
+            && mir_has_loop(cx.tcx, instance)
+        {
+            hot.insert(item);
+        }
+    }
+
+    // 2. Iterative Tarjan SCC over root call graph to catch direct & mutual recursion
+    // (critical for recursive descent parsers & AST evaluators like boa, tlx, comrak).
+    let n = root_fns.len();
+    let mut index_counter = 0u32;
+    let mut indices = vec![u32::MAX; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    // Call stack frames: (node, next_edge_index)
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if indices[start] != u32::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, edge_i)) = call_stack.last_mut() {
+            let v_idx = *v;
+            let used = cx.usage_map.get_used_items(root_fns[v_idx]);
+            if *edge_i < used.len() {
+                let callee = used[*edge_i];
+                *edge_i += 1;
+                if let Some(&w) = fn_to_idx.get(&callee) {
+                    if w == v_idx {
+                        hot.insert(root_fns[v_idx]);
+                    } else if indices[w] == u32::MAX {
+                        indices[w] = index_counter;
+                        lowlink[w] = index_counter;
+                        index_counter += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v_idx] = lowlink[v_idx].min(indices[w]);
+                    }
+                }
+            } else {
+                if lowlink[v_idx] == indices[v_idx] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v_idx {
+                            break;
+                        }
+                    }
+                    if scc.len() > 1 {
+                        for w in scc {
+                            hot.insert(root_fns[w]);
+                        }
+                    }
+                }
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v_idx]);
+                }
+            }
+        }
+    }
+
+    // 3. Promote small direct callees of hot functions (up to 2 hops) so LLVM's inliner
+    // sees hot loops together with their small module-local helpers.
+    let promote_limit = std::env::var("RUSTC_FAST_PROMOTE_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60);
+    if promote_limit > 0 {
+        let mut frontier: Vec<MonoItem<'tcx>> =
+            root_fns.iter().copied().filter(|item| hot.contains(item)).collect();
+        for _ in 0..2 {
+            let mut next_frontier = Vec::new();
+            for item in frontier {
+                for &callee in cx.usage_map.get_used_items(item) {
+                    if fn_to_idx.contains_key(&callee)
+                        && !hot.contains(&callee)
+                        && callee.size_estimate(cx.tcx) <= promote_limit
+                    {
+                        hot.insert(callee);
+                        next_frontier.push(callee);
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+        }
+    }
+
+    hot
+}
+
 fn place_mono_items<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     mono_items: &[MonoItem<'tcx>],
 ) -> PlacedMonoItems<'tcx> {
     let mut codegen_units = UnordMap::default();
     let is_incremental_build = cx.tcx.sess.opts.incremental.is_some();
+    let fast_tiered = cx.tcx.sess.opts.fast_release()
+        && !is_incremental_build
+        && std::env::var("RUSTC_FAST_HOT_COLD").as_deref() == Ok("1");
+    let hot_items = if fast_tiered {
+        compute_hot_mono_items(cx, mono_items)
+    } else {
+        FxHashSet::default()
+    };
     let mut internalization_candidates = UnordSet::default();
 
     // Determine if monomorphizations instantiated in this crate will be made
@@ -226,9 +427,15 @@ fn place_mono_items<'tcx>(
         let characteristic_def_id = characteristic_def_id_of_mono_item(cx.tcx, mono_item);
         let is_volatile = is_incremental_build && mono_item.is_generic_fn();
 
-        let cgu_name = match characteristic_def_id {
+        let base_cgu_name = match characteristic_def_id {
             Some(def_id) => compute_codegen_unit_name(cx.tcx, def_id, is_volatile, cgu_name_cache),
             None => fallback_cgu_name,
+        };
+        let cgu_name = if fast_tiered {
+            let prefix = if hot_items.contains(&mono_item) { "hot." } else { "cold." };
+            Symbol::intern(&format!("{prefix}{}", base_cgu_name.as_str()))
+        } else {
+            base_cgu_name
         };
 
         let cgu = codegen_units.entry(cgu_name).or_insert_with(|| CodegenUnit::new(cgu_name));
@@ -302,6 +509,43 @@ fn place_mono_items<'tcx>(
     }
 }
 
+fn merge_cgu_bucket<'tcx>(
+    codegen_units: &mut Vec<CodegenUnit<'tcx>>,
+    max_codegen_units: usize,
+    min_cgu_size: usize,
+) {
+    let max_codegen_units = max_codegen_units.max(1);
+    while codegen_units.len() > max_codegen_units {
+        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+        let cgu_dst = &codegen_units[max_codegen_units - 1];
+        let mut max_overlap = 0;
+        let mut max_overlap_i = max_codegen_units;
+        for (i, cgu_src) in codegen_units.iter().enumerate().skip(max_codegen_units) {
+            if cgu_src.size_estimate() <= max_overlap {
+                break;
+            }
+            let overlap = compute_inlined_overlap(cgu_dst, cgu_src);
+            if overlap > max_overlap {
+                max_overlap = overlap;
+                max_overlap_i = i;
+            }
+        }
+        let mut cgu_src = codegen_units.swap_remove(max_overlap_i);
+        let cgu_dst = &mut codegen_units[max_codegen_units - 1];
+        cgu_dst.items_mut().append(cgu_src.items_mut());
+        cgu_dst.compute_size_estimate();
+    }
+    while codegen_units.len() > 1
+        && codegen_units.iter().any(|cgu| cgu.size_estimate() < min_cgu_size)
+    {
+        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+        let mut smallest = codegen_units.pop().unwrap();
+        let second_smallest = codegen_units.last_mut().unwrap();
+        second_smallest.items_mut().append(smallest.items_mut());
+        second_smallest.compute_size_estimate();
+    }
+}
+
 // This function requires the CGUs to be sorted by name on input, and ensures
 // they are sorted by name on return, for deterministic behaviour.
 fn merge_codegen_units<'tcx>(
@@ -312,6 +556,65 @@ fn merge_codegen_units<'tcx>(
 
     // A sorted order here ensures merging is deterministic.
     assert!(codegen_units.is_sorted_by(|a, b| a.name().as_str() <= b.name().as_str()));
+
+    if cx.tcx.sess.opts.fast_release()
+        && cx.tcx.sess.opts.incremental.is_none()
+        && std::env::var("RUSTC_FAST_HOT_COLD").as_deref() == Ok("1")
+    {
+        let mut cold_cgus = Vec::new();
+        let mut hot_cgus = Vec::new();
+        for cgu in codegen_units.drain(..) {
+            if cgu.name().as_str().starts_with("hot.") {
+                hot_cgus.push(cgu);
+            } else {
+                cold_cgus.push(cgu);
+            }
+        }
+        let hot_max = std::env::var("RUSTC_FAST_HOT_CGUS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8);
+        let cold_max = std::env::var("RUSTC_FAST_COLD_CGUS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(24);
+        merge_cgu_bucket(&mut hot_cgus, hot_max, 1800);
+        merge_cgu_bucket(&mut cold_cgus, cold_max, 1800);
+
+        cold_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+        hot_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+
+        let max_len = cold_cgus.len().max(hot_cgus.len()).max(1);
+        let num_digits = max_len.ilog10() as usize + 1;
+        let mut global_idx: usize = 0;
+
+        for (index, mut cgu) in cold_cgus.into_iter().enumerate() {
+            let suffix = format!("c{index:0num_digits$}");
+            let name = cx.tcx.build_cgu_name_no_mangle(LOCAL_CRATE, &["cgu"], Some(suffix));
+            cgu.set_name(name);
+            cgu.set_symbol_name(Symbol::intern(&rustc_symbol_mangling::mangle_cgu(
+                cx.tcx,
+                LOCAL_CRATE,
+                Either::Left(global_idx.try_into().unwrap()),
+            )));
+            global_idx += 1;
+            codegen_units.push(cgu);
+        }
+        for (index, mut cgu) in hot_cgus.into_iter().enumerate() {
+            let suffix = format!("h{index:0num_digits$}");
+            let name = cx.tcx.build_cgu_name_no_mangle(LOCAL_CRATE, &["cgu"], Some(suffix));
+            cgu.set_name(name);
+            cgu.set_symbol_name(Symbol::intern(&rustc_symbol_mangling::mangle_cgu(
+                cx.tcx,
+                LOCAL_CRATE,
+                Either::Left(global_idx.try_into().unwrap()),
+            )));
+            global_idx += 1;
+            codegen_units.push(cgu);
+        }
+        codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        return;
+    }
 
     // This map keeps track of what got merged into what.
     let mut cgu_contents: UnordMap<Symbol, Vec<Symbol>> =
@@ -782,6 +1085,9 @@ fn static_visibility<'tcx>(
                     | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM,
             ) {
                 *can_be_internalized = false;
+                if tcx.sess.opts.fast_lazy_jit() {
+                    return Visibility::Default;
+                }
             }
         }
 
@@ -953,6 +1259,9 @@ fn mono_item_visibility<'tcx>(
                 | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM,
         ) {
             *can_be_internalized = false;
+            if tcx.sess.opts.fast_lazy_jit() {
+                return Visibility::Default;
+            }
         }
 
         Visibility::Hidden

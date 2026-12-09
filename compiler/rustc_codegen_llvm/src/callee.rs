@@ -94,6 +94,13 @@ pub(crate) fn get_fn<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>, instance: Instance<'t
         // has been applied to the definition (wherever that definition may be).
 
         llvm::set_linkage(llfn, llvm::Linkage::ExternalLinkage);
+
+        if crate::lazy_jit::is_lazy_jit_active() {
+            if !tcx.is_foreign_item(instance_def_id) {
+                crate::lazy_jit::record_lazy_fn_instance(sym, instance);
+            }
+            llfn
+        } else {
         let is_generic = instance.args.non_erasable_generics().next().is_some();
 
         let is_hidden = if is_generic {
@@ -149,6 +156,7 @@ pub(crate) fn get_fn<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>, instance: Instance<'t
         cx.assume_dso_local(llfn, true);
 
         llfn
+        }
     };
 
     cx.instances.borrow_mut().insert(instance, llfn);

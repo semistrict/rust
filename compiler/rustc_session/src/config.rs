@@ -1304,7 +1304,48 @@ impl Options {
     }
 
     #[inline]
+    pub fn fast_mode(&self) -> bool {
+        fast_mode_enabled_from_env()
+    }
+
+    #[inline]
+    pub fn fast_release(&self) -> bool {
+        self.fast_mode() && self.optimize != OptLevel::No
+    }
+
+    #[inline]
+    pub fn fast_jit(&self) -> bool {
+        self.fast_release() && fast_jit_enabled_from_env()
+    }
+
+    #[inline]
+    pub fn fast_lazy_jit(&self) -> bool {
+        self.fast_release() && fast_lazy_jit_enabled_from_env()
+    }
+
+    #[inline]
+    pub fn fast_lazy_sig(&self) -> bool {
+        self.fast_mode()
+            && !self.output_types.should_codegen()
+            && fast_lazy_sig_enabled_from_env()
+    }
+
+    #[inline]
+    pub fn fast_early_rmeta(&self) -> bool {
+        self.fast_mode()
+            && !self.fast_lazy_jit()
+            && self.output_types.contains_key(&OutputType::Metadata)
+            && self.output_types.should_codegen()
+            && !self.output_types.contains_key(&OutputType::Mir)
+            && !self.unstable_opts.validate_mir
+            && std::env::var("RUSTC_FAST_EARLY_RMETA").as_deref() != Ok("0")
+    }
+
+    #[inline]
     pub fn share_generics(&self) -> bool {
+        if self.fast_lazy_jit() {
+            return false;
+        }
         match self.unstable_opts.share_generics {
             Some(setting) => setting,
             // Sharing instantiations means fewer copies, at the cost of leaving them opaque to
@@ -2511,6 +2552,44 @@ fn parse_remap_path_prefix(
         .collect()
 }
 
+pub fn fast_mode_enabled_from_env() -> bool {
+    match std::env::var("RUSTC_FAST") {
+        Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => {
+            // Enable automatically for user builds, but stay off while rustbuild
+            // bootstraps std/rustc itself (where RUSTC_STAGE is set).
+            std::env::var_os("RUSTC_STAGE").is_none()
+        }
+    }
+}
+
+pub fn fast_jit_enabled_from_env() -> bool {
+    match std::env::var("RUSTC_FAST_JIT") {
+        Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+pub fn fast_lazy_sig_enabled_from_env() -> bool {
+    match std::env::var("RUSTC_FAST_LAZY_SIG") {
+        Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+pub static LAZY_JIT_RUNTIME_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn fast_lazy_jit_enabled_from_env() -> bool {
+    if LAZY_JIT_RUNTIME_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    match std::env::var("RUSTC_FAST_LAZY_JIT") {
+        Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
 // JUSTIFICATION: before wrapper fn is available
 #[allow(rustc::bad_opt_access)]
 pub fn build_session_options(
@@ -2600,12 +2679,66 @@ pub fn build_session_options(
     let output_types = parse_output_types(early_dcx, &unstable_opts, matches);
 
     let mut cg = CodegenOptions::build(early_dcx, matches, &mut collected_options);
-    let (disable_local_thinlto, codegen_units) = should_override_cgus_and_disable_thinlto(
+    let fast_mode = fast_mode_enabled_from_env();
+    if fast_mode {
+        cg.lto = LtoCli::No;
+        cg.linker_plugin_lto = LinkerPluginLto::Disabled;
+        cg.embed_bitcode = false;
+        cg.strip = Strip::None;
+        cg.split_debuginfo = Some(rustc_target::spec::SplitDebuginfo::Off);
+        if cg.embed_metadata.is_none()
+            && unstable_opts.embed_metadata.is_none()
+            && output_types.contains_key(&OutputType::Metadata)
+            && std::env::var("RUSTC_FAST_EMBED_META").as_deref() != Ok("1")
+        {
+            cg.embed_metadata = Some(false);
+        }
+        if unstable_opts.share_generics.is_none() {
+            let share = std::env::var("RUSTC_FAST_SHARE_GENERICS").as_deref() != Ok("0");
+            unstable_opts.share_generics = Some(share);
+        }
+        if let Ok(cci) = std::env::var("RUSTC_FAST_CCI") {
+            match cci.as_str() {
+                "never" => unstable_opts.cross_crate_inline_threshold = InliningThreshold::Never,
+                "always" => unstable_opts.cross_crate_inline_threshold = InliningThreshold::Always,
+                s => {
+                    if let Ok(n) = s.parse::<usize>() {
+                        unstable_opts.cross_crate_inline_threshold =
+                            InliningThreshold::Sometimes(n);
+                    }
+                }
+            }
+        } else if fast_jit_enabled_from_env() {
+            // In tiered JIT mode, Tier-1 inlines across crates directly from embedded bitcode,
+            // so skip cross-crate MIR serialization in .rmeta!
+            unstable_opts.cross_crate_inline_threshold = InliningThreshold::Never;
+        } else {
+            // Keep tiny helpers (<= 25 MIR stmts) cross-crate inlinable for runtime speed
+            // while skipping MIR serialization for medium/large functions in .rmeta.
+            unstable_opts.cross_crate_inline_threshold = InliningThreshold::Sometimes(25);
+        }
+        if unstable_opts.function_sections.is_none()
+            && std::env::var("RUSTC_FAST_FUNC_SECTIONS").as_deref() != Ok("1")
+        {
+            unstable_opts.function_sections = Some(false);
+        }
+        let target_cgus = std::env::var("RUSTC_FAST_CGUS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32);
+        if cg.codegen_units.map_or(true, |n| n < target_cgus) {
+            cg.codegen_units = Some(target_cgus);
+        }
+    }
+    let (mut disable_local_thinlto, codegen_units) = should_override_cgus_and_disable_thinlto(
         early_dcx,
         &output_types,
         matches,
         cg.codegen_units,
     );
+    if fast_mode {
+        disable_local_thinlto = true;
+    }
 
     let incremental = cg.incremental.as_ref().map(PathBuf::from);
 
@@ -2753,14 +2886,50 @@ pub fn build_session_options(
         );
     }
 
-    let cg = cg;
+    let mut cg = cg;
 
     let opt_level = parse_opt_level(early_dcx, matches, &cg);
     // The `-g` and `-C debuginfo` flags specify the same setting, so we want to be able
     // to use them interchangeably. See the note above (regarding `-O` and `-C opt-level`)
     // for more details.
     let debug_assertions = cg.debug_assertions.unwrap_or(opt_level == OptLevel::No);
-    let debuginfo = select_debuginfo(matches, &cg);
+    let mut debuginfo = select_debuginfo(matches, &cg);
+    if fast_mode {
+        debuginfo = DebugInfo::None;
+        if unstable_opts.mir_opt_level.is_none() {
+            let default_mir_opt =
+                if opt_level == OptLevel::No || fast_jit_enabled_from_env() { 0 } else { 2 };
+            let mir_opt = std::env::var("RUSTC_FAST_MIR_OPT")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(default_mir_opt);
+            unstable_opts.mir_opt_level = Some(mir_opt);
+        }
+        if target_triple.tuple().contains("linux")
+            && cg.linker.is_none()
+            && cg.linker_flavor.is_none()
+        {
+            match std::env::var("RUSTC_FAST_LINKER").as_deref() {
+                Ok("none") => {}
+                Ok("mold") => {
+                    cg.link_args.push("-fuse-ld=mold".to_string());
+                }
+                Ok("lld") => {
+                    if !cg.linker_features.disabled.contains(LinkerFeatures::LLD) {
+                        cg.linker_features.enabled.insert(LinkerFeatures::LLD);
+                    }
+                }
+                _ => {
+                    if std::path::Path::new("/usr/bin/mold").exists() {
+                        cg.link_args.push("-fuse-ld=mold".to_string());
+                    } else if !cg.linker_features.disabled.contains(LinkerFeatures::LLD) {
+                        cg.linker_features.enabled.insert(LinkerFeatures::LLD);
+                    }
+                }
+            }
+        }
+    }
+    let cg = cg;
 
     if !unstable_options_enabled {
         if let Err(error) = cg.linker_features.check_unstable_variants(&target_triple) {
@@ -2870,12 +3039,21 @@ pub fn build_session_options(
 
     let verbose = matches.opt_present("verbose") || unstable_opts.verbose_internals;
 
+    let fast_threads_str = if fast_mode
+        && unstable_opts.threads.is_none()
+        && matches.opt_str("jobs-frontend").is_none()
+    {
+        let default_threads = if lint_cap.is_some() { 4 } else { 8 };
+        Some(std::env::var("RUSTC_FAST_THREADS").unwrap_or_else(|_| default_threads.to_string()))
+    } else {
+        None
+    };
     let jobs = parse_jobs_all(
         early_dcx,
         matches,
-        unstable_opts.threads.as_deref(),
+        unstable_opts.threads.as_deref().or(fast_threads_str.as_deref()),
         unstable_opts.no_parallel_backend,
-        unstable_opts.unstable_options,
+        unstable_opts.unstable_options || fast_threads_str.is_some(),
     );
 
     Options {

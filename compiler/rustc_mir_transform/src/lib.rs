@@ -515,7 +515,9 @@ fn mir_promoted(
         bb.statements.shrink_to_fit();
     }
 
-    lint_tail_expr_drop_order::run_lint(tcx, def, &body);
+    if !tcx.sess.opts.fast_mode() {
+        lint_tail_expr_drop_order::run_lint(tcx, def, &body);
+    }
 
     let promoted = promote_pass.promoted_fragments.into_inner();
     (tcx.alloc_steal_mir(body), tcx.alloc_steal_promoted(promoted))
@@ -582,14 +584,16 @@ fn mir_drops_elaborated_and_const_checked(tcx: TyCtxt<'_>, def: LocalDefId) -> &
     let is_fn_like = tcx.def_kind(def).is_fn_like();
     if is_fn_like {
         // Do not compute the mir call graph without said call graph actually being used.
-        if pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def.to_def_id()))
-            || inline::ForceInline::should_run_pass_for_callee(tcx, def.to_def_id())
-        {
+        let need_inline = !tcx.sess.opts.fast_lazy_jit()
+            && pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def.to_def_id()));
+        if need_inline || inline::ForceInline::should_run_pass_for_callee(tcx, def.to_def_id()) {
             tcx.ensure_done().mir_inliner_callees(ty::InstanceKind::Item(def.to_def_id()));
         }
     }
 
-    tcx.ensure_done().check_liveness(def);
+    if !tcx.sess.opts.fast_mode() {
+        tcx.ensure_done().check_liveness(def);
+    }
 
     let (body, _) = tcx.mir_promoted(def);
     let mut body = body.steal();
@@ -681,6 +685,20 @@ fn run_analysis_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
 
 /// Returns the sequence of passes that lowers analysis to runtime MIR.
 fn run_runtime_lowering_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    if tcx.sess.opts.fast_mode() {
+        let passes: &[&dyn MirPass<'tcx>] = &[
+            &add_call_guards::CriticalCallEdges,
+            &add_subtyping_projections::Subtyper,
+            &elaborate_drops::ElaborateDrops,
+            &abort_unwinding_calls::AbortUnwindingCalls,
+            &add_moves_for_packed_drops::AddMovesForPackedDrops,
+            &erase_deref_temps::EraseDerefTemps,
+            &elaborate_box_derefs::ElaborateBoxDerefs,
+            &coroutine::StateTransform,
+        ];
+        pm::run_passes_no_validate(tcx, body, passes, Some(MirPhase::Runtime(RuntimePhase::Initial)));
+        return;
+    }
     let passes: &[&dyn MirPass<'tcx>] = &[
         // These next passes must be executed together.
         &add_call_guards::CriticalCallEdges,
@@ -722,6 +740,50 @@ fn run_runtime_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
 }
 
 pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    if tcx.sess.opts.fast_lazy_jit()
+        && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+    {
+        body.var_debug_info.clear();
+        pm::run_passes(
+            tcx,
+            body,
+            &[
+                &lower_slice_len::LowerSliceLenCalls,
+                &inline::ForceInline,
+                &remove_storage_markers::RemoveStorageMarkers,
+                &remove_zsts::RemoveZsts,
+                &remove_unneeded_drops::RemoveUnneededDrops,
+                &simplify::SimplifyCfg::Final,
+                &add_call_guards::CriticalCallEdges,
+            ],
+            Some(MirPhase::Runtime(RuntimePhase::Optimized)),
+        );
+        return;
+    }
+
+    if tcx.sess.opts.fast_release() && std::env::var("RUSTC_FAST_FULL_MIR_OPT").as_deref() != Ok("1")
+    {
+        body.var_debug_info.clear();
+        pm::run_passes(
+            tcx,
+            body,
+            &[
+                &lower_slice_len::LowerSliceLenCalls,
+                &inline::ForceInline,
+                &inline::Inline,
+                &remove_storage_markers::RemoveStorageMarkers,
+                &remove_zsts::RemoveZsts,
+                &remove_unneeded_drops::RemoveUnneededDrops,
+                &unreachable_enum_branching::UnreachableEnumBranching,
+                &remove_noop_landing_pads::RemoveNoopLandingPads,
+                &simplify::SimplifyCfg::Final,
+                &add_call_guards::CriticalCallEdges,
+            ],
+            Some(MirPhase::Runtime(RuntimePhase::Optimized)),
+        );
+        return;
+    }
+
     fn o1<T>(x: T) -> WithMinOptLevel<T> {
         WithMinOptLevel(1, x)
     }
@@ -845,7 +907,9 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
     // Before doing anything, remember which items are being mentioned so that the set of items
     // visited does not depend on the optimization level.
     // We do not use `run_passes` for this as that might skip the pass if `injection_phase` is set.
-    mentioned_items::MentionedItems.run_pass(tcx, &mut body);
+    if !tcx.sess.opts.fast_lazy_jit() {
+        mentioned_items::MentionedItems.run_pass(tcx, &mut body);
+    }
 
     // If `mir_drops_elaborated_and_const_checked` found that the current body has unsatisfiable
     // predicates, it will shrink the MIR to a single `unreachable` terminator.

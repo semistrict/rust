@@ -125,6 +125,31 @@ pub(crate) fn compile_codegen_unit(
 
             // If this codegen unit contains the main function, also create the
             // wrapper here
+            if cx.sess().opts.fast_lazy_jit()
+                && cx.tcx.crate_types().contains(&rustc_structures::CrateType::Executable)
+                && cx.codegen_unit.is_primary()
+            {
+                let out_path = rustc_session::output::out_filename(
+                    cx.sess(),
+                    rustc_structures::CrateType::Executable,
+                    cx.tcx.output_filenames(()),
+                    cx.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
+                );
+                let out_file = out_path.as_path();
+                let abs_out = if out_file.is_absolute() {
+                    out_file.to_path_buf()
+                } else {
+                    std::env::current_dir().unwrap_or_default().join(out_file)
+                };
+                let manifest_str = format!("{}.jit.json\0", abs_out.display());
+                let bytes = manifest_str.as_bytes();
+                let llty = cx.type_array(cx.type_i8(), bytes.len() as u64);
+                let gv = cx.declare_global("__rustc_lazy_jit_manifest_path", llty);
+                let init = cx.const_bytes(bytes);
+                llvm::set_initializer(gv, init);
+                llvm::set_global_constant(gv, true);
+                llvm::set_linkage(gv, llvm::Linkage::ExternalLinkage);
+            }
             if let Some(entry) =
                 maybe_create_entry_wrapper::<Builder<'_, '_, '_>>(&cx, cx.codegen_unit)
             {

@@ -336,6 +336,7 @@ pub fn compiler_entrypoint(at_args: &[String], callbacks: &mut (dyn Callbacks + 
             }
 
             let metadata = passes::finish_and_emit_metadata(tcx);
+            passes::finish_post_metadata_analysis(tcx);
             let linker = Linker::codegen_and_build_linker(tcx, codegen_backend, metadata);
 
             if let Some(metrics_dir) = &sess.opts.unstable_opts.metrics_dir {
@@ -1708,4 +1709,418 @@ pub fn main() -> ExitCode {
     }
 
     exit_code
+}
+
+mod lazy_jit_manifest {
+    pub struct LazyJitManifest {
+        pub rt_so: String,
+        pub cwd: String,
+        pub args: Vec<String>,
+        pub env: Vec<(String, String)>,
+    }
+
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn expect(&mut self, ch: u8) -> Result<(), ()> {
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == ch {
+                self.i += 1;
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        fn parse_string(&mut self) -> Result<String, ()> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                self.i += 1;
+                if c == b'"' {
+                    return Ok(out);
+                }
+                if c == b'\\' {
+                    if self.i >= self.b.len() {
+                        return Err(());
+                    }
+                    let esc = self.b[self.i];
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        other => out.push(other as char),
+                    }
+                } else {
+                    out.push(c as char);
+                }
+            }
+            Err(())
+        }
+        fn parse_string_array(&mut self) -> Result<Vec<String>, ()> {
+            self.expect(b'[')?;
+            let mut v = Vec::new();
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b']' {
+                self.i += 1;
+                return Ok(v);
+            }
+            loop {
+                v.push(self.parse_string()?);
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b',' {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+            self.expect(b']')?;
+            Ok(v)
+        }
+        fn parse_env_array(&mut self) -> Result<Vec<(String, String)>, ()> {
+            self.expect(b'[')?;
+            let mut v = Vec::new();
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b']' {
+                self.i += 1;
+                return Ok(v);
+            }
+            loop {
+                self.expect(b'[')?;
+                let k = self.parse_string()?;
+                self.expect(b',')?;
+                let val = self.parse_string()?;
+                self.expect(b']')?;
+                v.push((k, val));
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b',' {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+            self.expect(b']')?;
+            Ok(v)
+        }
+    }
+
+    pub fn parse(src: &str) -> Result<LazyJitManifest, ()> {
+        let mut p = Parser { b: src.as_bytes(), i: 0 };
+        p.expect(b'{')?;
+        let mut rt_so = String::new();
+        let mut cwd = String::new();
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        loop {
+            p.skip_ws();
+            if p.i < p.b.len() && p.b[p.i] == b'}' {
+                break;
+            }
+            let key = p.parse_string()?;
+            p.expect(b':')?;
+            match key.as_str() {
+                "driver_so" => {
+                    let _ = p.parse_string()?;
+                }
+                "rt_so" => rt_so = p.parse_string()?,
+                "cwd" => cwd = p.parse_string()?,
+                "args" => args = p.parse_string_array()?,
+                "env" => env = p.parse_env_array()?,
+                _ => return Err(()),
+            }
+            p.skip_ws();
+            if p.i < p.b.len() && p.b[p.i] == b',' {
+                p.i += 1;
+            }
+        }
+        Ok(LazyJitManifest { rt_so, cwd, args, env })
+    }
+}
+
+struct LazyJitRunCallbacks {
+    rt_so_path: PathBuf,
+    runtime_cwd: PathBuf,
+    saved_env: Vec<(String, Option<String>)>,
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+    host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    exit_code: std::ffi::c_int,
+}
+
+unsafe impl Send for LazyJitRunCallbacks {}
+
+impl Callbacks for LazyJitRunCallbacks {
+    fn after_analysis<'tcx>(
+        &mut self,
+        compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        // Restore target process cwd and env before running user code!
+        let _ = env::set_current_dir(&self.runtime_cwd);
+        for (k, orig) in &self.saved_env {
+            unsafe {
+                match orig {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+        self.exit_code = compiler.codegen_backend.run_lazy_jit_main(
+            tcx,
+            &self.rt_so_path,
+            self.argc,
+            self.argv,
+            self.host_dlsym,
+        );
+        Compilation::Stop
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rustc_fast_lazy_jit_run_main(
+    manifest_path: *const std::ffi::c_char,
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+    host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+) -> std::ffi::c_int {
+    let manifest_str = unsafe { std::ffi::CStr::from_ptr(manifest_path) }.to_string_lossy();
+    let content = match fs::read_to_string(manifest_str.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[rustc-jit] failed to read manifest {manifest_str}: {e}");
+            return 101;
+        }
+    };
+    let manifest = match lazy_jit_manifest::parse(&content) {
+        Ok(m) => m,
+        Err(()) => {
+            eprintln!("[rustc-jit] failed to parse manifest {manifest_str}");
+            return 101;
+        }
+    };
+
+    let runtime_cwd = env::current_dir().unwrap_or_default();
+    let mut saved_env = Vec::new();
+    // Prevent stale Cargo jobserver FDs from causing warnings in the JIT driver.
+    for k in ["CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+        if let Ok(v) = env::var(k) {
+            saved_env.push((k.to_owned(), Some(v)));
+            unsafe { env::remove_var(k) };
+        }
+    }
+    for (k, v) in &manifest.env {
+        if k == "CARGO_MAKEFLAGS" || k == "MAKEFLAGS" {
+            continue;
+        }
+        saved_env.push((k.clone(), env::var(k).ok()));
+        unsafe { env::set_var(k, v) };
+    }
+    // Enable fast_mode + lazy_sig while loading main.rs into TyCtxt so startup is blazing fast!
+    saved_env.push(("RUSTC_FAST".to_owned(), env::var("RUSTC_FAST").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_JIT".to_owned(), env::var("RUSTC_FAST_LAZY_JIT").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_SIG".to_owned(), env::var("RUSTC_FAST_LAZY_SIG").ok()));
+    unsafe {
+        env::set_var("RUSTC_FAST", "1");
+        env::set_var("RUSTC_FAST_LAZY_JIT", "1");
+        env::set_var("RUSTC_FAST_LAZY_SIG", "1");
+    }
+
+    if !manifest.cwd.is_empty() {
+        let _ = env::set_current_dir(&manifest.cwd);
+    }
+
+    // Build argv for rustc_driver, stripping --emit=... so we never overwrite files on disk!
+    let mut rustc_args = Vec::with_capacity(manifest.args.len() + 4);
+    rustc_args.push("rustc".to_owned());
+    let mut skip_next = false;
+    for a in &manifest.args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--emit" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--emit=") || a.starts_with("--json=") || a.starts_with("--error-format=")
+        {
+            continue;
+        }
+        rustc_args.push(a.clone());
+    }
+    rustc_args.push("--emit=metadata".to_owned());
+    // Disable DWARF debuginfo in the lazy JIT so CodegenCx + TPDE stay fast and never
+    // bail out to LLVM on debug intrinsics.
+    rustc_args.push("-C".to_owned());
+    rustc_args.push("debuginfo=0".to_owned());
+    // Ensure sysroot points at the stage1 sysroot (not the user binary's dir) so
+    // TpdeWrapper::get_or_init_soft locates tpde-plugin.so!
+    if !rustc_args.iter().any(|a| a == "--sysroot" || a.starts_with("--sysroot=")) {
+        let rt_path = Path::new(&manifest.rt_so);
+        // .../sysroot/lib/rustlib/<triple>/lib/librustc_fast_lazy_jit_rt.so -> 5 parents up
+        if let Some(sysroot) = rt_path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            rustc_args.push("--sysroot".to_owned());
+            rustc_args.push(sysroot.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut callbacks = LazyJitRunCallbacks {
+        rt_so_path: PathBuf::from(manifest.rt_so),
+        runtime_cwd,
+        saved_env,
+        argc,
+        argv,
+        host_dlsym,
+        exit_code: 101,
+    };
+
+    let _ = catch_with_exit_code(|| {
+        compiler_entrypoint(&rustc_args, &mut callbacks);
+    });
+    callbacks.exit_code
+}
+
+struct LazyJitAttachCallbacks {
+    rt_so_path: PathBuf,
+    rt_ptr: *mut std::ffi::c_void,
+    runtime_cwd: PathBuf,
+    saved_env: Vec<(String, Option<String>)>,
+    host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    exit_code: std::ffi::c_int,
+}
+
+unsafe impl Send for LazyJitAttachCallbacks {}
+
+impl Callbacks for LazyJitAttachCallbacks {
+    fn after_analysis<'tcx>(
+        &mut self,
+        compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        let _ = env::set_current_dir(&self.runtime_cwd);
+        for (k, orig) in &self.saved_env {
+            unsafe {
+                match orig {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+        self.exit_code = compiler.codegen_backend.attach_lazy_jit_compiler(
+            tcx,
+            &self.rt_so_path,
+            self.rt_ptr,
+            self.host_dlsym,
+        );
+        Compilation::Stop
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rustc_fast_lazy_jit_attach_compiler(
+    manifest_path: *const std::ffi::c_char,
+    rt_ptr: *mut std::ffi::c_void,
+    host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+) -> std::ffi::c_int {
+    let manifest_str = unsafe { std::ffi::CStr::from_ptr(manifest_path) }.to_string_lossy();
+    let Ok(content) = fs::read_to_string(manifest_str.as_ref()) else {
+        return 101;
+    };
+    let Ok(manifest) = lazy_jit_manifest::parse(&content) else {
+        return 101;
+    };
+
+    let runtime_cwd = env::current_dir().unwrap_or_default();
+    let mut saved_env = Vec::new();
+    for k in ["CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+        if let Ok(v) = env::var(k) {
+            saved_env.push((k.to_owned(), Some(v)));
+            unsafe { env::remove_var(k) };
+        }
+    }
+    for (k, v) in &manifest.env {
+        if k == "CARGO_MAKEFLAGS" || k == "MAKEFLAGS" {
+            continue;
+        }
+        saved_env.push((k.clone(), env::var(k).ok()));
+        unsafe { env::set_var(k, v) };
+    }
+    saved_env.push(("RUSTC_FAST".to_owned(), env::var("RUSTC_FAST").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_JIT".to_owned(), env::var("RUSTC_FAST_LAZY_JIT").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_SIG".to_owned(), env::var("RUSTC_FAST_LAZY_SIG").ok()));
+    unsafe {
+        env::set_var("RUSTC_FAST", "1");
+        env::set_var("RUSTC_FAST_LAZY_JIT", "1");
+        env::set_var("RUSTC_FAST_LAZY_SIG", "1");
+    }
+
+    if !manifest.cwd.is_empty() {
+        let _ = env::set_current_dir(&manifest.cwd);
+    }
+
+    let mut rustc_args = Vec::with_capacity(manifest.args.len() + 6);
+    rustc_args.push("rustc".to_owned());
+    let mut skip_next = false;
+    for a in &manifest.args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--emit" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--emit=") || a.starts_with("--json=") || a.starts_with("--error-format=")
+        {
+            continue;
+        }
+        rustc_args.push(a.clone());
+    }
+    rustc_args.push("--emit=metadata".to_owned());
+    rustc_args.push("-C".to_owned());
+    rustc_args.push("debuginfo=0".to_owned());
+    if !rustc_args.iter().any(|a| a == "--sysroot" || a.starts_with("--sysroot=")) {
+        let rt_path = Path::new(&manifest.rt_so);
+        if let Some(sysroot) = rt_path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            rustc_args.push("--sysroot".to_owned());
+            rustc_args.push(sysroot.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut callbacks = LazyJitAttachCallbacks {
+        rt_so_path: PathBuf::from(manifest.rt_so),
+        rt_ptr,
+        runtime_cwd,
+        saved_env,
+        host_dlsym,
+        exit_code: 101,
+    };
+
+    let _ = catch_with_exit_code(|| {
+        compiler_entrypoint(&rustc_args, &mut callbacks);
+    });
+    callbacks.exit_code
 }

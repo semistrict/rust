@@ -61,6 +61,7 @@ fn write_output_file<'ll>(
     file_type: llvm::FileType,
     self_profiler_ref: &SelfProfilerRef,
     verify_llvm_ir: bool,
+    allow_tpde: bool,
 ) {
     debug!("write_output_file output={:?} dwo_output={:?}", output, dwo_output);
     let output_c = path_to_c_string(output);
@@ -72,7 +73,11 @@ fn write_output_file<'ll>(
         std::ptr::null()
     };
 
-    let tpde = TpdeWrapper::get_instance();
+    let tpde_opts = if allow_tpde {
+        TpdeWrapper::get_instance().options().clone()
+    } else {
+        TpdeWrapper::options_disabled()
+    };
     let result = unsafe {
         llvm::LLVMRustWriteOutputFile(
             target,
@@ -82,7 +87,7 @@ fn write_output_file<'ll>(
             file_type,
             verify_llvm_ir,
             no_builtins,
-            tpde.options().clone(),
+            tpde_opts,
         )
     };
 
@@ -106,6 +111,16 @@ pub(crate) fn create_informational_target_machine(sess: &Session) -> OwnedTarget
     target_machine_factory(sess, config::OptLevel::No)(sess.dcx(), config)
 }
 
+fn parse_fast_cg_opt(var: &str, default: config::OptLevel) -> config::OptLevel {
+    match std::env::var(var).as_deref() {
+        Ok("0") => config::OptLevel::No,
+        Ok("1") => config::OptLevel::Less,
+        Ok("2") => config::OptLevel::More,
+        Ok("3") => config::OptLevel::Aggressive,
+        _ => default,
+    }
+}
+
 pub(crate) fn create_target_machine(tcx: TyCtxt<'_>, mod_name: &str) -> OwnedTargetMachine {
     let split_dwarf_file = if tcx.sess.target_can_use_split_dwarf() {
         tcx.output_filenames(()).split_dwarf_path(
@@ -121,7 +136,24 @@ pub(crate) fn create_target_machine(tcx: TyCtxt<'_>, mod_name: &str) -> OwnedTar
         Some(tcx.output_filenames(()).temp_path_for_cgu(OutputType::Object, mod_name));
     let config = TargetMachineFactoryConfig { split_dwarf_file, output_obj_file };
 
-    target_machine_factory(tcx.sess, tcx.sess.opts.optimize)(tcx.dcx(), config)
+    let opt_level = if tcx.sess.opts.fast_release() {
+        if mod_name.contains("-cgu.c") {
+            parse_fast_cg_opt("RUSTC_FAST_COLD_CGOPT", config::OptLevel::Less)
+        } else {
+            let default_cg_opt = if rustc_session::config::fast_jit_enabled_from_env()
+                || std::env::var("RUSTC_FAST_TPDE").as_deref() != Ok("0")
+            {
+                config::OptLevel::No
+            } else {
+                config::OptLevel::Less
+            };
+            parse_fast_cg_opt("RUSTC_FAST_HOT_CGOPT", default_cg_opt)
+        }
+    } else {
+        tcx.sess.opts.optimize
+    };
+
+    target_machine_factory(tcx.sess, opt_level)(tcx.dcx(), config)
 }
 
 // `s` and `z` are the same codegen level; what tells LLVM that they are size builds is the
@@ -496,7 +528,9 @@ fn diagnostic_handler_callback_inner(
                     dcx.emit_err(FromLlvmDiag { message });
                 }
                 llvm::DiagnosticSeverity::Warning => {
-                    dcx.emit_warn(FromLlvmDiag { message });
+                    if !message.contains("TPDE compilation failed") {
+                        dcx.emit_warn(FromLlvmDiag { message });
+                    }
                 }
                 _ => {}
             };
@@ -904,6 +938,42 @@ fn optimize_inner<'ll>(
 
     // FIXME(ZuseZ4): support SanitizeHWAddress and prevent illegal/unsupported opts
 
+    let mut fast_config_owned;
+    let config = if config.fast_release && module.kind == ModuleKind::Regular {
+        fast_config_owned = config.clone();
+        fast_config_owned.no_prepopulate_passes = true;
+        fast_config_owned.vectorize_loop = false;
+        fast_config_owned.vectorize_slp = false;
+        fast_config_owned.merge_functions = false;
+        if module.name.contains("-cgu.c") {
+            let cold_passes = std::env::var("RUSTC_FAST_COLD_PASSES").unwrap_or_else(|_| {
+                "function(sroa,simplifycfg),always-inline,cgscc(inline,function(sroa,early-cse,simplifycfg))".to_string()
+            });
+            fast_config_owned.passes = if cold_passes.is_empty() { vec![] } else { vec![cold_passes] };
+            fast_config_owned.opt_level = Some(config::OptLevel::No);
+        } else {
+            let jit_mode = rustc_session::config::fast_jit_enabled_from_env();
+            let hot_passes = std::env::var("RUSTC_FAST_HOT_PASSES").unwrap_or_else(|_| {
+                if jit_mode { String::new() } else { "__rustc_fast_tpde_ic".to_string() }
+            });
+            if hot_passes == "native-o1" {
+                fast_config_owned.no_prepopulate_passes = false;
+                fast_config_owned.passes = vec![];
+            } else {
+                fast_config_owned.passes =
+                    if hot_passes.is_empty() { vec![] } else { vec![hot_passes] };
+            }
+            fast_config_owned.opt_level = Some(if jit_mode && fast_config_owned.passes.is_empty() {
+                config::OptLevel::No
+            } else {
+                config::OptLevel::Less
+            });
+        }
+        &fast_config_owned
+    } else {
+        config
+    };
+
     if let Some(opt_level) = config.opt_level {
         let opt_stage = match cgcx.lto {
             Lto::Fat => llvm::OptStage::PreLinkFatLTO,
@@ -1117,6 +1187,7 @@ pub(crate) fn codegen(
                 llvm::FileType::AssemblyFile,
                 prof,
                 config.verify_llvm_ir,
+                false,
             );
             Some(path)
         } else {
@@ -1143,6 +1214,33 @@ pub(crate) fn codegen(
                     (_, SplitDwarfKind::Split) => Some(dwo_out),
                 };
 
+                let jit_mode =
+                    config.fast_release
+                        && module.kind == ModuleKind::Regular
+                        && rustc_session::config::fast_jit_enabled_from_env();
+                if jit_mode {
+                    let call_thresh = std::env::var("RUSTC_FAST_JIT_CALL_THRESH")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(2000);
+                    let osr_thresh = std::env::var("RUSTC_FAST_JIT_OSR_THRESH")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(20000);
+                    unsafe {
+                        llvm::LLVMRustPrepareJitOsr(llmod, call_thresh, osr_thresh);
+                    }
+                }
+
+                let allow_tpde = match std::env::var("RUSTC_FAST_TPDE").as_deref() {
+                    Ok("0" | "off" | "none") => false,
+                    Ok("opt0") => !config.fast_release,
+                    Ok("cold") => !config.fast_release || module.name.contains("-cgu.c"),
+                    // Default ("all"): compile all CGUs through TPDE (falls back cleanly to LLVM
+                    // for unsupported IR like inline asm).
+                    _ => true,
+                };
+
                 write_output_file(
                     dcx,
                     tm,
@@ -1153,6 +1251,7 @@ pub(crate) fn codegen(
                     llvm::FileType::ObjectFile,
                     prof,
                     config.verify_llvm_ir,
+                    allow_tpde,
                 );
 
                 (Some(obj_out), dwo_out)

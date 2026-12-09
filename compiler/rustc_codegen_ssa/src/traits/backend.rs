@@ -104,6 +104,27 @@ pub trait CodegenBackend {
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any>;
 
+    fn run_lazy_jit_main<'tcx>(
+        &self,
+        _tcx: TyCtxt<'tcx>,
+        _rt_so_path: &std::path::Path,
+        _argc: std::ffi::c_int,
+        _argv: *const *const std::ffi::c_char,
+        _host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        panic!("run_lazy_jit_main not supported by this codegen backend")
+    }
+
+    fn attach_lazy_jit_compiler<'tcx>(
+        &self,
+        _tcx: TyCtxt<'tcx>,
+        _rt_so_path: &std::path::Path,
+        _rt_ptr: *mut std::ffi::c_void,
+        _host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        panic!("attach_lazy_jit_compiler not supported by this codegen backend")
+    }
+
     /// This is called on the returned `Box<dyn Any>` from [`codegen_crate`](Self::codegen_crate).
     fn join_codegen(
         &self,

@@ -69,7 +69,7 @@ pub enum BitcodeSection {
 }
 
 /// Module-specific configuration for `optimize_and_codegen`.
-#[derive(Encodable, Decodable)]
+#[derive(Clone, Encodable, Decodable)]
 pub struct ModuleConfig {
     /// Names of additional optimization passes to run.
     pub passes: Vec<String>,
@@ -112,6 +112,7 @@ pub struct ModuleConfig {
     pub autodiff: Vec<config::AutoDiff>,
     pub autodiff_post_passes: Option<String>,
     pub offload: Vec<config::Offload>,
+    pub fast_release: bool,
 }
 
 impl ModuleConfig {
@@ -252,7 +253,11 @@ impl ModuleConfig {
                 ),
             },
 
-            emit_lifetime_markers: sess.emit_lifetime_markers(),
+            emit_lifetime_markers: if sess.opts.fast_mode() {
+                false
+            } else {
+                sess.emit_lifetime_markers()
+            },
             llvm_plugins: if_regular!(sess.opts.unstable_opts.llvm_plugins.clone(), vec![]),
             autodiff: if_regular!(sess.opts.unstable_opts.autodiff.clone(), vec![]),
             autodiff_post_passes: if_regular!(
@@ -260,6 +265,7 @@ impl ModuleConfig {
                 None
             ),
             offload: if_regular!(sess.opts.unstable_opts.offload.clone(), vec![]),
+            fast_release: if_regular!(sess.opts.fast_release(), false),
         }
     }
 

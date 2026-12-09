@@ -498,6 +498,9 @@ pub fn maybe_create_entry_wrapper<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     cx: &'a Bx::CodegenCx,
     cgu: &CodegenUnit<'tcx>,
 ) -> Option<Bx::Function> {
+    if cx.sess().opts.fast_lazy_jit() {
+        return None;
+    }
     let (main_def_id, entry_type) = cx.tcx().entry_fn(())?;
     let main_is_local = main_def_id.is_local();
     let instance = Instance::mono(cx.tcx(), main_def_id);
@@ -816,6 +819,83 @@ pub fn codegen_crate<
     // This likely is a temporary measure. Once we don't have to support the
     // non-parallel compiler anymore, we can compile CGUs end-to-end in
     // parallel and get rid of the complicated scheduling logic.
+    let fast_parallel_all_cgus = tcx.sess.opts.fast_mode()
+        && matches!(tcx.sess.opts.jobs.frontend, JobsMode::Parallel(_));
+
+    if fast_parallel_all_cgus {
+        let batch_size = match tcx.sess.opts.jobs.frontend {
+            JobsMode::Parallel(t) => t.get().max(1),
+            JobsMode::Sequential => 1,
+        };
+        let mut idx = 0;
+        while idx < codegen_units.len() {
+            let end = (idx + batch_size).min(codegen_units.len());
+            let batch_indices: Vec<usize> = (idx..end)
+                .filter(|&i| cgu_reuse[i] == CguReuse::No)
+                .collect();
+
+            let start_time = Instant::now();
+            let mut compiled_batch: FxHashMap<usize, _> = if batch_indices.len() > 1 {
+                par_map(batch_indices, |i| {
+                    let module = backend.compile_codegen_unit(
+                        tcx,
+                        codegen_units[i].name(),
+                        bitcode_needed,
+                    );
+                    (i, IntoDynSyncSend(module))
+                })
+            } else {
+                batch_indices
+                    .into_iter()
+                    .map(|i| {
+                        let module = backend.compile_codegen_unit(
+                            tcx,
+                            codegen_units[i].name(),
+                            bitcode_needed,
+                        );
+                        (i, IntoDynSyncSend(module))
+                    })
+                    .collect()
+            };
+            total_codegen_time += start_time.elapsed();
+
+            for i in idx..end {
+                ongoing_codegen.wait_for_signal_to_codegen_item();
+                ongoing_codegen.check_for_errors(tcx.sess);
+                let cgu = codegen_units[i];
+                match cgu_reuse[i] {
+                    CguReuse::No => {
+                        let (module, cost) = compiled_batch.remove(&i).unwrap().0;
+                        tcx.dcx().abort_if_errors();
+                        submit_codegened_module_to_llvm(&ongoing_codegen.coordinator, module, cost);
+                    }
+                    CguReuse::PreLto => {
+                        submit_pre_lto_module_to_llvm(
+                            tcx.sess,
+                            output_filenames,
+                            tcx.incr_comp_session.unwrap(),
+                            &ongoing_codegen.coordinator,
+                            CachedModuleCodegen {
+                                name: cgu.name().to_string(),
+                                source: cgu.previous_work_product(tcx),
+                            },
+                        );
+                        tcx.dcx().abort_if_errors();
+                    }
+                    CguReuse::PostLto => {
+                        submit_post_lto_module_to_llvm(
+                            &ongoing_codegen.coordinator,
+                            CachedModuleCodegen {
+                                name: cgu.name().to_string(),
+                                source: cgu.previous_work_product(tcx),
+                            },
+                        );
+                    }
+                }
+            }
+            idx = end;
+        }
+    } else {
     let mut pre_compiled_cgus = if let JobsMode::Parallel(threads) = tcx.sess.opts.jobs.frontend {
         tcx.sess.time("compile_first_CGU_batch", || {
             // Try to find one CGU to compile per thread.
@@ -892,6 +972,7 @@ pub fn codegen_crate<
                 );
             }
         }
+    }
     }
 
     ongoing_codegen.codegen_finished(tcx);

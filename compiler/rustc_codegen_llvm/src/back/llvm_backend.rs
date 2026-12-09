@@ -220,21 +220,29 @@ impl CodegenBackend for LlvmCodegenBackend {
 
         // -Zllvm-tpde requires the TPDE pass plugin, which may not be available. If TPDE is used but not available,
         // we emit an early error here and abort compilation.
+        // In fast mode, automatically enable TPDE in soft `Try` mode if the plugin is present.
         {
-            match llvm::TpdeWrapper::get_or_init(
-                &sess.opts.sysroot,
-                &sess.opts.unstable_opts.llvm_tpde,
-            ) {
-                Ok(_) => {}
-                Err(llvm::TpdeLibraryError::NotFound { err }) => {
-                    sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentMissing { err });
-                }
-                Err(llvm::TpdeLibraryError::LoadFailed { err }) => {
-                    sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentUnavailable { err });
+            let fast_auto_tpde = sess.opts.fast_mode()
+                && sess.opts.unstable_opts.llvm_tpde.is_none()
+                && !matches!(std::env::var("RUSTC_FAST_TPDE").as_deref(), Ok("0" | "off" | "none"));
+            if fast_auto_tpde {
+                let _ = llvm::TpdeWrapper::get_or_init_soft(&sess.opts.sysroot);
+            } else {
+                match llvm::TpdeWrapper::get_or_init(
+                    &sess.opts.sysroot,
+                    &sess.opts.unstable_opts.llvm_tpde,
+                ) {
+                    Ok(_) => {}
+                    Err(llvm::TpdeLibraryError::NotFound { err }) => {
+                        sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentMissing { err });
+                    }
+                    Err(llvm::TpdeLibraryError::LoadFailed { err }) => {
+                        sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentUnavailable { err });
+                    }
                 }
             }
 
-            if sess.opts.unstable_opts.llvm_tpde.is_some() {
+            if sess.opts.unstable_opts.llvm_tpde.is_some() && !sess.opts.fast_mode() {
                 if !matches!(sess.opts.optimize, OptLevel::No | OptLevel::Less) {
                     sess.dcx().emit_warn(crate::diagnostics::TpdeHighOptLevel);
                 }
@@ -384,6 +392,27 @@ impl CodegenBackend for LlvmCodegenBackend {
         crate::llvm_util::target_cpu(sess).to_string()
     }
 
+    fn run_lazy_jit_main<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        rt_so_path: &std::path::Path,
+        argc: std::ffi::c_int,
+        argv: *const *const std::ffi::c_char,
+        host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        crate::lazy_jit::run_lazy_jit_main(tcx, rt_so_path, argc, argv, host_dlsym)
+    }
+
+    fn attach_lazy_jit_compiler<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        rt_so_path: &std::path::Path,
+        rt_ptr: *mut std::ffi::c_void,
+        host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        crate::lazy_jit::attach_lazy_jit_compiler(tcx, rt_so_path, rt_ptr, host_dlsym)
+    }
+
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         use rustc_session::config::Offload;
 
@@ -530,7 +559,7 @@ unsafe impl Send for ModuleLlvm {}
 
 /// Shared helper to call [`llvm::LLVMContextCreate`] and then configure
 /// [`llvm::LLVMContextSetDiscardValueNames`].
-fn create_context_and_set_fewer_names(fewer_names: bool) -> ptr::NonNull<llvm::ContextRaw> {
+pub(crate) fn create_context_and_set_fewer_names(fewer_names: bool) -> ptr::NonNull<llvm::ContextRaw> {
     unsafe {
         let llcx_raw = llvm::LLVMContextCreate();
         llvm::LLVMContextSetDiscardValueNames(
@@ -538,6 +567,26 @@ fn create_context_and_set_fewer_names(fewer_names: bool) -> ptr::NonNull<llvm::C
             fewer_names.to_llvm_bool(),
         );
         llcx_raw
+    }
+}
+
+/// Runs `inner_fn` with a fresh ephemeral LLVM `Module` inside an existing `LLVMContext`
+/// and `TargetMachine`, then disposes only the `Module` (avoiding per-function `TargetMachine`
+/// and `LLVMContext` construction in lazy JIT mode).
+pub(crate) fn with_ephemeral_module_in_context<R>(
+    tcx: TyCtxt<'_>,
+    llcx_raw: ptr::NonNull<llvm::ContextRaw>,
+    tm: &OwnedTargetMachine,
+    mod_name: &str,
+    inner_fn: impl for<'ll> FnOnce(ModuleRefs<'ll>) -> R,
+) -> R {
+    unsafe {
+        let llcx = llvm::wrap_llcx(llcx_raw);
+        let llmod_raw = context::create_module(tcx, llcx, mod_name).llmod_raw();
+        let llmod = llvm::wrap_llmod(llcx, llmod_raw);
+        let res = inner_fn(ModuleRefs { llcx, llmod, tm: tm.raw(), _ph: PhantomData });
+        llvm::LLVMDisposeModule(llmod_raw);
+        res
     }
 }
 

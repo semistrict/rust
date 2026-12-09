@@ -1035,15 +1035,18 @@ fn inline_call<'tcx, I: Inliner<'tcx>>(
     // We need to reconstruct the `required_item` for the callee so that we can find and
     // remove it.
     let callee_item = MentionedItem::Fn(func_ty);
-    let caller_mentioned_items = caller_body.mentioned_items.as_mut().unwrap();
-    if let Some(idx) = caller_mentioned_items.iter().position(|item| item.node == callee_item) {
-        // We found the callee, so remove it and add its items instead.
-        caller_mentioned_items.remove(idx);
-        caller_mentioned_items.extend(callee_body.mentioned_items());
-    } else {
-        // If we can't find the callee, there's no point in adding its items. Probably it
-        // already got removed by being inlined elsewhere in the same function, so we already
-        // took its items.
+    if let (Some(caller_mentioned_items), Some(callee_mentioned_items)) =
+        (caller_body.mentioned_items.as_mut(), callee_body.mentioned_items.as_ref())
+    {
+        if let Some(idx) = caller_mentioned_items.iter().position(|item| item.node == callee_item) {
+            // We found the callee, so remove it and add its items instead.
+            caller_mentioned_items.remove(idx);
+            caller_mentioned_items.extend(callee_mentioned_items.iter().cloned());
+        } else {
+            // If we can't find the callee, there's no point in adding its items. Probably it
+            // already got removed by being inlined elsewhere in the same function, so we already
+            // took its items.
+        }
     }
 }
 

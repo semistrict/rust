@@ -677,6 +677,27 @@ impl<'a> CrateLocator<'a> {
                 // `is_stub` should never be true for .rmeta files.
                 assert_ne!(flavor, CrateFlavor::Rmeta);
 
+                // If an rlib contains only a metadata stub (from fast mode embed_metadata=false)
+                // and full metadata wasn't already resolved via `-L`, check the sibling `.rmeta`.
+                if slot.is_none() {
+                    let sibling_rmeta = lib.with_extension("rmeta");
+                    if sibling_rmeta.exists()
+                        && let Ok(rmeta_blob) = get_metadata_section(
+                            self.target,
+                            CrateFlavor::Rmeta,
+                            &sibling_rmeta,
+                            self.metadata_loader,
+                            self.cfg_version,
+                            Some(self.crate_name),
+                        )
+                        && let Some(rmeta_hash) =
+                            self.crate_matches(crate_rejections, &rmeta_blob, &sibling_rmeta)
+                        && rmeta_hash == hash
+                    {
+                        *slot = Some((rmeta_hash, rmeta_blob, sibling_rmeta, CrateFlavor::Rmeta));
+                    }
+                }
+
                 // Because rmeta files are resolved before rlib/dylib files, if this is a stub and
                 // we haven't found a slot already, it means that the full metadata is missing.
                 if slot.is_none() {
