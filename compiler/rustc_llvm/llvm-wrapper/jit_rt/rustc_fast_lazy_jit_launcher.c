@@ -108,17 +108,9 @@ static pthread_mutex_t g_so_miss_mu = PTHREAD_MUTEX_INITIALIZER;
 static RustcLazyJitResolveSoMissFn g_so_resolve_miss_fn = NULL;
 static char g_saved_rt_path[PATH_MAX] = {0};
 
-#ifdef __APPLE__
-static void macos_shutdown_active_atexit(void) {
-    static volatile int in_exit = 0;
-    if (__atomic_exchange_n(&in_exit, 1, __ATOMIC_ACQ_REL)) {
-        return;
-    }
-    __atomic_store_n(&g_so_exiting, 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0) {
-        fflush(NULL);
-        _exit(0);
-    }
+static volatile int g_in_exit = 0;
+
+static void shutdown_active_rt(void) {
     if (g_saved_rt_path[0]) {
         void *rt_h = dlopen(g_saved_rt_path, RTLD_LAZY | RTLD_NOLOAD);
         if (rt_h) {
@@ -131,41 +123,56 @@ static void macos_shutdown_active_atexit(void) {
     }
 }
 
-/* Re-register macos_shutdown_active_atexit AFTER dlopen()ing libLLVM, librustc_driver,
- * librustc_fast_lazy_jit_rt, or librustc_fast_jit_engine so LIFO atexit order runs our
- * shutdown hook BEFORE any lazily-registered LLVM/C++ static destructors. */
-void __rustc_lazy_jit_macos_arm_atexit(void) {
-    atexit(macos_shutdown_active_atexit);
-}
-#else
 /* Intercept exit() so binaries calling std::process::exit() (e.g. comrak)
- * join Tier-1 worker threads and persist .jit.cache/.jit.so BEFORE glibc
- * tears down lazily-registered libLLVM.so ManagedStatic atexit destructors! */
+ * join Tier-1 worker threads and persist .jit.cache/.jit.{so,dylib} BEFORE libc
+ * tears down lazily-registered libLLVM ManagedStatic atexit destructors, and
+ * preserve the exact exit status when a lazy so-miss is in flight! */
 void exit(int status) {
     static void (*real_exit)(int) = NULL;
     if (!real_exit) {
         real_exit = (void (*)(int))dlsym(RTLD_NEXT, "exit");
     }
-    static volatile int in_exit = 0;
-    if (!__atomic_exchange_n(&in_exit, 1, __ATOMIC_ACQ_REL)) {
+    if (!__atomic_exchange_n(&g_in_exit, 1, __ATOMIC_ACQ_REL)) {
         __atomic_store_n(&g_so_exiting, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0) {
             fflush(NULL);
             _exit(status);
         }
-        if (g_saved_rt_path[0]) {
-            void *rt_h = dlopen(g_saved_rt_path, RTLD_LAZY | RTLD_NOLOAD);
-            if (rt_h) {
-                RustcLazyJitShutdownActiveFn shut =
-                    (RustcLazyJitShutdownActiveFn)dlsym(rt_h, "rustc_lazy_jit_rt_shutdown_active");
-                if (shut) {
-                    shut();
-                }
-            }
-        }
+        shutdown_active_rt();
     }
-    real_exit(status);
-    __builtin_unreachable();
+    if (real_exit) {
+        real_exit(status);
+    }
+    _exit(status);
+}
+
+#ifdef __APPLE__
+/* Fallback atexit hook on macOS for foreign two-level-namespace dylibs that call
+ * libSystem's exit() directly without passing through the main binary's exit()
+ * interposer. Shares g_in_exit so it no-ops whenever exit() already ran, and never
+ * calls _exit(0) (which would clobber a non-zero exit code). */
+static void macos_shutdown_active_atexit(void) {
+    if (__atomic_exchange_n(&g_in_exit, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    __atomic_store_n(&g_so_exiting, 1, __ATOMIC_RELEASE);
+    /* Wait briefly for any in-flight so-miss resolver to observe g_so_exiting and finish;
+     * if still in flight, skip teardown rather than clobbering the real exit status. */
+    for (int i = 0; i < 2000 && __atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0; i++) {
+        usleep(1000);
+    }
+    if (__atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0) {
+        fflush(NULL);
+        return;
+    }
+    shutdown_active_rt();
+}
+
+/* Re-register macos_shutdown_active_atexit AFTER dlopen()ing libLLVM, librustc_driver,
+ * librustc_fast_lazy_jit_rt, or librustc_fast_jit_engine so LIFO atexit order runs our
+ * shutdown hook BEFORE any lazily-registered LLVM/C++ static destructors. */
+void __rustc_lazy_jit_macos_arm_atexit(void) {
+    atexit(macos_shutdown_active_atexit);
 }
 #endif
 
@@ -799,6 +806,12 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
                 owned_rt = extract_json_string(buf, "rt_so");
                 if (owned_rt && owned_rt[0]) {
                     snprintf(g_saved_rt_path, sizeof(g_saved_rt_path), "%s", owned_rt);
+#ifdef __APPLE__
+                    /* Early fallback registration covering the window before the first
+                     * lazy so-miss dlopen; later __rustc_lazy_jit_macos_arm_atexit()
+                     * re-arms still run first (LIFO), and g_in_exit prevents duplicates. */
+                    __rustc_lazy_jit_macos_arm_atexit();
+#endif
                 }
                 free(buf);
             }
