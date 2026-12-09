@@ -178,7 +178,11 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
         tcx.par_hir_body_owners(|item_def_id| {
             let def_kind = tcx.def_kind(item_def_id);
             match def_kind {
-                DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst => {
+                DefKind::Static { .. } => {
+                    tcx.ensure_ok().eval_static_initializer(item_def_id);
+                    tcx.ensure_ok().typeck(item_def_id);
+                }
+                DefKind::Const | DefKind::AssocConst => {
                     tcx.ensure_ok().typeck(item_def_id);
                 }
                 DefKind::Closure
@@ -186,7 +190,8 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
                         tcx.hir_node_by_def_id(item_def_id),
                         hir::Node::Expr(hir::Expr {
                             kind: hir::ExprKind::Closure(hir::Closure {
-                                kind: hir::ClosureKind::CoroutineClosure(_),
+                                kind: hir::ClosureKind::CoroutineClosure(_)
+                                | hir::ClosureKind::Coroutine(_),
                                 ..
                             }),
                             ..
@@ -205,7 +210,8 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
                     tcx.hir_node_by_def_id(item_def_id),
                     hir::Node::Expr(hir::Expr {
                         kind: hir::ExprKind::Closure(hir::Closure {
-                            kind: hir::ClosureKind::CoroutineClosure(_),
+                            kind: hir::ClosureKind::CoroutineClosure(_)
+                                | hir::ClosureKind::Coroutine(_),
                             ..
                         }),
                         ..
@@ -300,7 +306,11 @@ pub fn check_crate_pre_metadata(tcx: TyCtxt<'_>) {
         tcx.par_hir_body_owners(|item_def_id| {
             let def_kind = tcx.def_kind(item_def_id);
             match def_kind {
-                DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst => {
+                DefKind::Static { .. } => {
+                    tcx.ensure_ok().eval_static_initializer(item_def_id);
+                    tcx.ensure_ok().typeck(item_def_id);
+                }
+                DefKind::Const | DefKind::AssocConst => {
                     tcx.ensure_ok().typeck(item_def_id);
                 }
                 DefKind::Closure
@@ -308,7 +318,8 @@ pub fn check_crate_pre_metadata(tcx: TyCtxt<'_>) {
                         tcx.hir_node_by_def_id(item_def_id),
                         hir::Node::Expr(hir::Expr {
                             kind: hir::ExprKind::Closure(hir::Closure {
-                                kind: hir::ClosureKind::CoroutineClosure(_),
+                                kind: hir::ClosureKind::CoroutineClosure(_)
+                                | hir::ClosureKind::Coroutine(_),
                                 ..
                             }),
                             ..
@@ -327,7 +338,8 @@ pub fn check_crate_pre_metadata(tcx: TyCtxt<'_>) {
                     tcx.hir_node_by_def_id(item_def_id),
                     hir::Node::Expr(hir::Expr {
                         kind: hir::ExprKind::Closure(hir::Closure {
-                            kind: hir::ClosureKind::CoroutineClosure(_),
+                            kind: hir::ClosureKind::CoroutineClosure(_)
+                                | hir::ClosureKind::Coroutine(_),
                             ..
                         }),
                         ..

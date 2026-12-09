@@ -199,7 +199,7 @@ fn exported_non_generic_symbols_provider_local<'tcx>(
         return &[];
     }
 
-    if tcx.sess.opts.fast_jvm() && !tcx.crate_types().contains(&CrateType::ProcMacro) {
+    if tcx.sess.opts.fast_lazy_jit() && !tcx.crate_types().contains(&CrateType::ProcMacro) {
         let mono_items = &tcx.collect_and_partition_mono_items(()).all_mono_items;
         let full = exported_non_generic_symbols_helper(tcx);
         let filtered: Vec<_> = full

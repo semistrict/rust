@@ -95,9 +95,9 @@ pub(crate) fn get_fn<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>, instance: Instance<'t
 
         llvm::set_linkage(llfn, llvm::Linkage::ExternalLinkage);
 
-        if crate::jvm_jit::is_jvm_jit_active() {
+        if crate::lazy_jit::is_lazy_jit_active() {
             if !tcx.is_foreign_item(instance_def_id) {
-                crate::jvm_jit::record_lazy_fn_instance(sym, instance);
+                crate::lazy_jit::record_lazy_fn_instance(sym, instance);
             }
             llfn
         } else {

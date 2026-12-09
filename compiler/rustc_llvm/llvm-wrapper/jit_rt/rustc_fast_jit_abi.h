@@ -66,7 +66,7 @@ typedef void (*RustcJitInitFn)(const RustcJitModuleDesc *start,
 typedef void (*RustcJitRegisterModFn)(const RustcJitModuleDesc *desc);
 typedef void *(*RustcJitFallbackSymFn)(void *ctx, const char *name);
 typedef void (*RustcJitOnFnCompiledFn)(void *ctx, const char *name, void *addr);
-typedef void (*RustcJitSetJvmHooksFn)(RustcJitFallbackSymFn fallback_sym,
+typedef void (*RustcJitSetLazyJitHooksFn)(RustcJitFallbackSymFn fallback_sym,
                                       RustcJitOnFnCompiledFn on_fn_compiled,
                                       void *ctx);
 typedef void *(*RustcJitCompileFnPtr)(RustcJitFnDesc *desc);
@@ -84,7 +84,7 @@ typedef void (*RustcJitOnTier1ObjFn)(void *ctx,
 typedef void (*RustcJitSetTier1ObjCbFn)(RustcJitOnTier1ObjFn cb, void *ctx);
 
 void rustc_fast_jit_register_module(const RustcJitModuleDesc *desc);
-void rustc_fast_jit_set_jvm_hooks(RustcJitFallbackSymFn fallback_sym,
+void rustc_fast_jit_set_lazy_jit_hooks(RustcJitFallbackSymFn fallback_sym,
                                   RustcJitOnFnCompiledFn on_fn_compiled,
                                   void *ctx);
 void rustc_fast_jit_set_tier1_obj_cb(RustcJitOnTier1ObjFn cb, void *ctx);

@@ -1711,8 +1711,8 @@ pub fn main() -> ExitCode {
     exit_code
 }
 
-mod jvm_manifest {
-    pub struct JvmManifest {
+mod lazy_jit_manifest {
+    pub struct LazyJitManifest {
         pub rt_so: String,
         pub cwd: String,
         pub args: Vec<String>,
@@ -1815,7 +1815,7 @@ mod jvm_manifest {
         }
     }
 
-    pub fn parse(src: &str) -> Result<JvmManifest, ()> {
+    pub fn parse(src: &str) -> Result<LazyJitManifest, ()> {
         let mut p = Parser { b: src.as_bytes(), i: 0 };
         p.expect(b'{')?;
         let mut rt_so = String::new();
@@ -1844,11 +1844,11 @@ mod jvm_manifest {
                 p.i += 1;
             }
         }
-        Ok(JvmManifest { rt_so, cwd, args, env })
+        Ok(LazyJitManifest { rt_so, cwd, args, env })
     }
 }
 
-struct JvmRunCallbacks {
+struct LazyJitRunCallbacks {
     rt_so_path: PathBuf,
     runtime_cwd: PathBuf,
     saved_env: Vec<(String, Option<String>)>,
@@ -1858,9 +1858,9 @@ struct JvmRunCallbacks {
     exit_code: std::ffi::c_int,
 }
 
-unsafe impl Send for JvmRunCallbacks {}
+unsafe impl Send for LazyJitRunCallbacks {}
 
-impl Callbacks for JvmRunCallbacks {
+impl Callbacks for LazyJitRunCallbacks {
     fn after_analysis<'tcx>(
         &mut self,
         compiler: &interface::Compiler,
@@ -1876,7 +1876,7 @@ impl Callbacks for JvmRunCallbacks {
                 }
             }
         }
-        self.exit_code = compiler.codegen_backend.run_jvm_main(
+        self.exit_code = compiler.codegen_backend.run_lazy_jit_main(
             tcx,
             &self.rt_so_path,
             self.argc,
@@ -1888,7 +1888,7 @@ impl Callbacks for JvmRunCallbacks {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustc_fast_jvm_run_main(
+pub unsafe extern "C" fn rustc_fast_lazy_jit_run_main(
     manifest_path: *const std::ffi::c_char,
     argc: std::ffi::c_int,
     argv: *const *const std::ffi::c_char,
@@ -1898,14 +1898,14 @@ pub unsafe extern "C" fn rustc_fast_jvm_run_main(
     let content = match fs::read_to_string(manifest_str.as_ref()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[rustc-jvm] failed to read manifest {manifest_str}: {e}");
+            eprintln!("[rustc-jit] failed to read manifest {manifest_str}: {e}");
             return 101;
         }
     };
-    let manifest = match jvm_manifest::parse(&content) {
+    let manifest = match lazy_jit_manifest::parse(&content) {
         Ok(m) => m,
         Err(()) => {
-            eprintln!("[rustc-jvm] failed to parse manifest {manifest_str}");
+            eprintln!("[rustc-jit] failed to parse manifest {manifest_str}");
             return 101;
         }
     };
@@ -1928,11 +1928,11 @@ pub unsafe extern "C" fn rustc_fast_jvm_run_main(
     }
     // Enable fast_mode + lazy_sig while loading main.rs into TyCtxt so startup is blazing fast!
     saved_env.push(("RUSTC_FAST".to_owned(), env::var("RUSTC_FAST").ok()));
-    saved_env.push(("RUSTC_FAST_JVM".to_owned(), env::var("RUSTC_FAST_JVM").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_JIT".to_owned(), env::var("RUSTC_FAST_LAZY_JIT").ok()));
     saved_env.push(("RUSTC_FAST_LAZY_SIG".to_owned(), env::var("RUSTC_FAST_LAZY_SIG").ok()));
     unsafe {
         env::set_var("RUSTC_FAST", "1");
-        env::set_var("RUSTC_FAST_JVM", "1");
+        env::set_var("RUSTC_FAST_LAZY_JIT", "1");
         env::set_var("RUSTC_FAST_LAZY_SIG", "1");
     }
 
@@ -1968,7 +1968,7 @@ pub unsafe extern "C" fn rustc_fast_jvm_run_main(
     // TpdeWrapper::get_or_init_soft locates tpde-plugin.so!
     if !rustc_args.iter().any(|a| a == "--sysroot" || a.starts_with("--sysroot=")) {
         let rt_path = Path::new(&manifest.rt_so);
-        // .../sysroot/lib/rustlib/<triple>/lib/librustc_fast_jvm_rt.so -> 5 parents up
+        // .../sysroot/lib/rustlib/<triple>/lib/librustc_fast_lazy_jit_rt.so -> 5 parents up
         if let Some(sysroot) = rt_path
             .parent()
             .and_then(|p| p.parent())
@@ -1981,7 +1981,7 @@ pub unsafe extern "C" fn rustc_fast_jvm_run_main(
         }
     }
 
-    let mut callbacks = JvmRunCallbacks {
+    let mut callbacks = LazyJitRunCallbacks {
         rt_so_path: PathBuf::from(manifest.rt_so),
         runtime_cwd,
         saved_env,
@@ -1997,7 +1997,7 @@ pub unsafe extern "C" fn rustc_fast_jvm_run_main(
     callbacks.exit_code
 }
 
-struct JvmAttachCallbacks {
+struct LazyJitAttachCallbacks {
     rt_so_path: PathBuf,
     rt_ptr: *mut std::ffi::c_void,
     runtime_cwd: PathBuf,
@@ -2006,9 +2006,9 @@ struct JvmAttachCallbacks {
     exit_code: std::ffi::c_int,
 }
 
-unsafe impl Send for JvmAttachCallbacks {}
+unsafe impl Send for LazyJitAttachCallbacks {}
 
-impl Callbacks for JvmAttachCallbacks {
+impl Callbacks for LazyJitAttachCallbacks {
     fn after_analysis<'tcx>(
         &mut self,
         compiler: &interface::Compiler,
@@ -2023,7 +2023,7 @@ impl Callbacks for JvmAttachCallbacks {
                 }
             }
         }
-        self.exit_code = compiler.codegen_backend.attach_jvm_compiler(
+        self.exit_code = compiler.codegen_backend.attach_lazy_jit_compiler(
             tcx,
             &self.rt_so_path,
             self.rt_ptr,
@@ -2034,7 +2034,7 @@ impl Callbacks for JvmAttachCallbacks {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustc_fast_jvm_attach_compiler(
+pub unsafe extern "C" fn rustc_fast_lazy_jit_attach_compiler(
     manifest_path: *const std::ffi::c_char,
     rt_ptr: *mut std::ffi::c_void,
     host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
@@ -2043,7 +2043,7 @@ pub unsafe extern "C" fn rustc_fast_jvm_attach_compiler(
     let Ok(content) = fs::read_to_string(manifest_str.as_ref()) else {
         return 101;
     };
-    let Ok(manifest) = jvm_manifest::parse(&content) else {
+    let Ok(manifest) = lazy_jit_manifest::parse(&content) else {
         return 101;
     };
 
@@ -2063,11 +2063,11 @@ pub unsafe extern "C" fn rustc_fast_jvm_attach_compiler(
         unsafe { env::set_var(k, v) };
     }
     saved_env.push(("RUSTC_FAST".to_owned(), env::var("RUSTC_FAST").ok()));
-    saved_env.push(("RUSTC_FAST_JVM".to_owned(), env::var("RUSTC_FAST_JVM").ok()));
+    saved_env.push(("RUSTC_FAST_LAZY_JIT".to_owned(), env::var("RUSTC_FAST_LAZY_JIT").ok()));
     saved_env.push(("RUSTC_FAST_LAZY_SIG".to_owned(), env::var("RUSTC_FAST_LAZY_SIG").ok()));
     unsafe {
         env::set_var("RUSTC_FAST", "1");
-        env::set_var("RUSTC_FAST_JVM", "1");
+        env::set_var("RUSTC_FAST_LAZY_JIT", "1");
         env::set_var("RUSTC_FAST_LAZY_SIG", "1");
     }
 
@@ -2110,7 +2110,7 @@ pub unsafe extern "C" fn rustc_fast_jvm_attach_compiler(
         }
     }
 
-    let mut callbacks = JvmAttachCallbacks {
+    let mut callbacks = LazyJitAttachCallbacks {
         rt_so_path: PathBuf::from(manifest.rt_so),
         rt_ptr,
         runtime_cwd,

@@ -1,7 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "rustc_fast_jvm_abi.h"
+#include "rustc_fast_lazy_jit_abi.h"
 #include "rustc_fast_jit_abi.h"
 
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
@@ -73,7 +73,7 @@ struct StubTable {
         SlowThunks = Base + REGION_BYTES;
         Got = reinterpret_cast<void **>(Base + 2 * REGION_BYTES);
         CommonPtrSlot = reinterpret_cast<void **>(Base + 3 * REGION_BYTES);
-        *CommonPtrSlot = reinterpret_cast<void *>(&rustc_jvm_lazy_trampoline_common);
+        *CommonPtrSlot = reinterpret_cast<void *>(&rustc_lazy_jit_lazy_trampoline_common);
         return true;
     }
 
@@ -214,12 +214,12 @@ static inline const char *jit_desc_str(const RustcJitModuleDesc *Mod, uint32_t O
 
 } // namespace
 
-struct JvmTlsSlotMeta {
+struct LazyJitTlsSlotMeta {
     size_t Size = 64;
     bool IsZeroFill = true;
 };
 
-struct JvmTlsDesc {
+struct LazyJitTlsDesc {
     uint64_t SlotId;
     const void *TemplateAddr;
 };
@@ -231,7 +231,7 @@ struct OsrEngineHandles {
     void *DlHandle = nullptr;
     RustcJitInitFn InitFn = nullptr;
     RustcJitRegisterModFn RegisterModFn = nullptr;
-    RustcJitSetJvmHooksFn SetHooksFn = nullptr;
+    RustcJitSetLazyJitHooksFn SetHooksFn = nullptr;
     RustcJitSetTier1ObjCbFn SetTier1ObjCbFn = nullptr;
     RustcJitCompileFnPtr CompileFn = nullptr;
     RustcOsrEnterFnPtr OsrEnterFn = nullptr;
@@ -255,7 +255,7 @@ struct LazyAttachState {
     std::thread CompilerThread;
 };
 
-struct RustcJvmRt {
+struct RustcLazyJitRt {
     StubTable Stubs;
     std::unique_ptr<LLJIT> JIT;
     JITDylib *HooksJD = nullptr;
@@ -265,16 +265,16 @@ struct RustcJvmRt {
     std::recursive_mutex JitMu;
 
     std::mutex TlsMu;
-    std::vector<JvmTlsSlotMeta> TlsSlots;
+    std::vector<LazyJitTlsSlotMeta> TlsSlots;
     std::unordered_map<std::string, uint64_t> NameToTlsSlot;
 
     OsrEngineHandles Osr;
     LazyAttachState Attach;
 
-    RustcJvmResolveStubCb ResolveStubCb = nullptr;
-    RustcJvmIsLazySymCb IsLazySymCb = nullptr;
-    RustcJvmResolveStaticCb ResolveStaticCb = nullptr;
-    RustcJvmHostDlsymCb HostDlsymCb = nullptr;
+    RustcLazyJitResolveStubCb ResolveStubCb = nullptr;
+    RustcLazyJitIsLazySymCb IsLazySymCb = nullptr;
+    RustcLazyJitResolveStaticCb ResolveStaticCb = nullptr;
+    RustcLazyJitHostDlsymCb HostDlsymCb = nullptr;
     void *CbCtx = nullptr;
 
     std::unordered_map<std::string, uint32_t> NameToStub;
@@ -321,9 +321,9 @@ struct RustcJvmRt {
     std::chrono::steady_clock::time_point StartTime;
 };
 
-static RustcJvmRt *g_active_rt = nullptr;
+static RustcLazyJitRt *g_active_rt = nullptr;
 
-extern "C" void *rustc_jvm_tls_get_addr(const JvmTlsDesc *Desc) {
+extern "C" void *rustc_lazy_jit_tls_get_addr(const LazyJitTlsDesc *Desc) {
     if (!Desc) return nullptr;
     uint64_t Id = Desc->SlotId;
     /* Trivially-destructible POD so ThreadSlots is NEVER destroyed before Rust's
@@ -335,7 +335,7 @@ extern "C" void *rustc_jvm_tls_get_addr(const JvmTlsDesc *Desc) {
     }
     size_t Sz = 64;
     bool IsZero = true;
-    if (RustcJvmRt *Rt = g_active_rt) {
+    if (RustcLazyJitRt *Rt = g_active_rt) {
         std::lock_guard<std::mutex> Lock(Rt->TlsMu);
         if (Id < Rt->TlsSlots.size()) {
             Sz = Rt->TlsSlots[Id].Size;
@@ -346,7 +346,7 @@ extern "C" void *rustc_jvm_tls_get_addr(const JvmTlsDesc *Desc) {
     if (AllocSz == 0) AllocSz = 64;
     void *Buf = nullptr;
     if (posix_memalign(&Buf, 64, AllocSz) != 0 || !Buf) {
-        fprintf(stderr, "[rustc-jvm] FATAL: TLS allocation failed (size=%zu)\n", AllocSz);
+        fprintf(stderr, "[rustc-jit] FATAL: TLS allocation failed (size=%zu)\n", AllocSz);
         abort();
     }
     if (IsZero || !Desc->TemplateAddr) {
@@ -362,7 +362,7 @@ extern "C" void *rustc_jvm_tls_get_addr(const JvmTlsDesc *Desc) {
         while (NewCap <= Id) NewCap *= 2;
         void **NewArr = static_cast<void **>(std::realloc(ThreadSlots, NewCap * sizeof(void *)));
         if (!NewArr) {
-            fprintf(stderr, "[rustc-jvm] FATAL: TLS slot table realloc failed\n");
+            fprintf(stderr, "[rustc-jit] FATAL: TLS slot table realloc failed\n");
             abort();
         }
         std::memset(NewArr + ThreadSlotsCap, 0, (NewCap - ThreadSlotsCap) * sizeof(void *));
@@ -373,7 +373,7 @@ extern "C" void *rustc_jvm_tls_get_addr(const JvmTlsDesc *Desc) {
     return Buf;
 }
 
-static void *lookup_exe_symtab(RustcJvmRt *Rt, const std::string &Name) {
+static void *lookup_exe_symtab(RustcLazyJitRt *Rt, const std::string &Name) {
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
     if (!Rt->ExeSymtabLoaded) {
         Rt->ExeSymtabLoaded = true;
@@ -447,12 +447,12 @@ static void *lookup_exe_symtab(RustcJvmRt *Rt, const std::string &Name) {
  * Tier-1 LLVM -O2 + Mid-Loop OSR bridge (lazy-loaded librustc_fast_jit_engine.so)
  * ============================================================================ */
 
-static void *jvm_osr_fallback_sym(void *Ctx, const char *Name) {
-    auto *Rt = static_cast<RustcJvmRt *>(Ctx);
+static void *lazy_jit_osr_fallback_sym(void *Ctx, const char *Name) {
+    auto *Rt = static_cast<RustcLazyJitRt *>(Ctx);
     if (!Rt || !Name) return nullptr;
     std::string Key(Name);
     if (Key == "__tls_get_addr") {
-        return reinterpret_cast<void *>(&rustc_jvm_tls_get_addr);
+        return reinterpret_cast<void *>(&rustc_lazy_jit_tls_get_addr);
     }
     {
         std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
@@ -482,7 +482,7 @@ static void *jvm_osr_fallback_sym(void *Ctx, const char *Name) {
         int Kind = Rt->IsLazySymCb(Rt->CbCtx, Key.data(), Key.size());
         if (Kind == 1) {
             uint32_t StubId = 0;
-            return rustc_jvm_rt_get_or_create_stub(Rt, Key.data(), Key.size(), &StubId);
+            return rustc_lazy_jit_rt_get_or_create_stub(Rt, Key.data(), Key.size(), &StubId);
         } else if (Kind == 2 && Rt->ResolveStaticCb) {
             return Rt->ResolveStaticCb(Rt->CbCtx, Key.data(), Key.size());
         }
@@ -490,14 +490,14 @@ static void *jvm_osr_fallback_sym(void *Ctx, const char *Name) {
         std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
         if (Rt->KnownLazyFnSyms.count(Key)) {
             uint32_t StubId = 0;
-            return rustc_jvm_rt_get_or_create_stub(Rt, Key.data(), Key.size(), &StubId);
+            return rustc_lazy_jit_rt_get_or_create_stub(Rt, Key.data(), Key.size(), &StubId);
         }
     }
     return nullptr;
 }
 
-static void jvm_osr_on_fn_compiled(void *Ctx, const char *Name, void *Addr) {
-    auto *Rt = static_cast<RustcJvmRt *>(Ctx);
+static void lazy_jit_osr_on_fn_compiled(void *Ctx, const char *Name, void *Addr) {
+    auto *Rt = static_cast<RustcLazyJitRt *>(Ctx);
     if (!Rt || !Name || !Addr) return;
     /* Patch the W^X stub's GOT slot straight to Tier-1 -O2 code, WITHOUT overwriting
      * Rt->CompiledSyms[Name] so canonical function pointer identity (fn_addr_eq) stays intact. */
@@ -508,14 +508,14 @@ static void jvm_osr_on_fn_compiled(void *Ctx, const char *Name, void *Addr) {
     }
 }
 
-static void jvm_osr_on_tier1_obj(void *Ctx,
+static void lazy_jit_osr_on_tier1_obj(void *Ctx,
                                  int IsOsr,
                                  const char *FnName,
                                  uint32_t HeaderBBIdx,
                                  const char *EntryName,
                                  const uint8_t *ObjBytes,
                                  size_t ObjLen) {
-    auto *Rt = static_cast<RustcJvmRt *>(Ctx);
+    auto *Rt = static_cast<RustcLazyJitRt *>(Ctx);
     if (!Rt || !FnName || !EntryName || !ObjBytes || ObjLen == 0) return;
     std::string Key = make_tier1_key(IsOsr != 0, FnName, HeaderBBIdx);
     std::lock_guard<std::mutex> Lock(Rt->Tier1CacheMu);
@@ -535,7 +535,7 @@ static void jvm_osr_on_tier1_obj(void *Ctx,
 
 class Tier1CacheSymGenerator : public DefinitionGenerator {
 public:
-    explicit Tier1CacheSymGenerator(RustcJvmRt *Rt) : Rt(Rt) {}
+    explicit Tier1CacheSymGenerator(RustcLazyJitRt *Rt) : Rt(Rt) {}
 
     Error tryToGenerate(LookupState &LS, LookupKind K, JITDylib &JD,
                         JITDylibLookupFlags JDLookupFlags,
@@ -563,10 +563,10 @@ public:
     }
 
 private:
-    RustcJvmRt *Rt;
+    RustcLazyJitRt *Rt;
 };
 
-static void *try_load_cached_tier1(RustcJvmRt *Rt,
+static void *try_load_cached_tier1(RustcLazyJitRt *Rt,
                                    bool IsOsr,
                                    const RustcJitModuleDesc *Mod,
                                    uint32_t FnNameOff,
@@ -650,7 +650,7 @@ static void *try_load_cached_tier1(RustcJvmRt *Rt,
     return Addr;
 }
 
-static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
+static bool ensure_osr_engine_loaded(RustcLazyJitRt *Rt) {
     int St = Rt->Osr.State.load(std::memory_order_acquire);
     if (St == 1) return true;
     if (St == -1) return false;
@@ -674,7 +674,7 @@ static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
         EnginePath = EnvPath;
     } else {
         Dl_info Dli{};
-        if (dladdr(reinterpret_cast<void *>(&rustc_jvm_rt_create), &Dli) && Dli.dli_fname) {
+        if (dladdr(reinterpret_cast<void *>(&rustc_lazy_jit_rt_create), &Dli) && Dli.dli_fname) {
             std::string SelfPath(Dli.dli_fname);
             size_t Slash = SelfPath.rfind('/');
             if (Slash != std::string::npos) {
@@ -688,8 +688,8 @@ static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
 
     void *H = dlopen(EnginePath.c_str(), RTLD_LAZY | RTLD_LOCAL);
     if (!H) {
-        if (getenv("RUSTC_FAST_JIT_STATS") || getenv("RUSTC_FAST_JVM_STATS")) {
-            fprintf(stderr, "[rustc-jvm] OSR engine dlopen(%s) failed: %s\n",
+        if (getenv("RUSTC_FAST_JIT_STATS") || getenv("RUSTC_FAST_LAZY_JIT_STATS")) {
+            fprintf(stderr, "[rustc-jit] OSR engine dlopen(%s) failed: %s\n",
                     EnginePath.c_str(), dlerror());
         }
         Rt->Osr.State.store(-1, std::memory_order_release);
@@ -701,7 +701,7 @@ static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
     Rt->Osr.RegisterModFn =
         reinterpret_cast<RustcJitRegisterModFn>(dlsym(H, "rustc_fast_jit_register_module"));
     Rt->Osr.SetHooksFn =
-        reinterpret_cast<RustcJitSetJvmHooksFn>(dlsym(H, "rustc_fast_jit_set_jvm_hooks"));
+        reinterpret_cast<RustcJitSetLazyJitHooksFn>(dlsym(H, "rustc_fast_jit_set_lazy_jit_hooks"));
     Rt->Osr.SetTier1ObjCbFn =
         reinterpret_cast<RustcJitSetTier1ObjCbFn>(dlsym(H, "rustc_fast_jit_set_tier1_obj_cb"));
     Rt->Osr.CompileFn =
@@ -717,17 +717,17 @@ static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
 
     if (!Rt->Osr.InitFn || !Rt->Osr.RegisterModFn || !Rt->Osr.CompileFn ||
         !Rt->Osr.OsrEnterFn || !Rt->Osr.EnqueueFn || !Rt->Osr.EnqueueOsrFn) {
-        fprintf(stderr, "[rustc-jvm] OSR engine missing symbols in %s\n", EnginePath.c_str());
+        fprintf(stderr, "[rustc-jit] OSR engine missing symbols in %s\n", EnginePath.c_str());
         Rt->Osr.State.store(-1, std::memory_order_release);
         return false;
     }
 
     Rt->Osr.InitFn(nullptr, nullptr);
     if (Rt->Osr.SetHooksFn) {
-        Rt->Osr.SetHooksFn(jvm_osr_fallback_sym, jvm_osr_on_fn_compiled, Rt);
+        Rt->Osr.SetHooksFn(lazy_jit_osr_fallback_sym, lazy_jit_osr_on_fn_compiled, Rt);
     }
     if (Rt->Osr.SetTier1ObjCbFn) {
-        Rt->Osr.SetTier1ObjCbFn(jvm_osr_on_tier1_obj, Rt);
+        Rt->Osr.SetTier1ObjCbFn(lazy_jit_osr_on_tier1_obj, Rt);
     }
     for (const RustcJitModuleDesc *Desc : Rt->Osr.AllMods) {
         Rt->Osr.RegisterModFn(Desc);
@@ -739,15 +739,15 @@ static bool ensure_osr_engine_loaded(RustcJvmRt *Rt) {
     static std::once_flag PostOsrAtExit;
     std::call_once(PostOsrAtExit, []() {
         atexit([]() {
-            if (RustcJvmRt *Active = g_active_rt) {
-                rustc_jvm_rt_destroy(Active);
+            if (RustcLazyJitRt *Active = g_active_rt) {
+                rustc_lazy_jit_rt_destroy(Active);
             }
         });
     });
     return true;
 }
 
-extern "C" void *rustc_jvm_osr_compile_fn(RustcJitFnDesc *Desc) {
+extern "C" void *rustc_lazy_jit_osr_compile_fn(RustcJitFnDesc *Desc) {
     if (!Desc) return nullptr;
     void *Fn = __atomic_load_n(&Desc->compiled_fn, __ATOMIC_ACQUIRE);
     if (Fn) return Fn;
@@ -756,7 +756,7 @@ extern "C" void *rustc_jvm_osr_compile_fn(RustcJitFnDesc *Desc) {
         Desc->counter = 0x3fffffff;
         return nullptr;
     }
-    RustcJvmRt *Rt = g_active_rt;
+    RustcLazyJitRt *Rt = g_active_rt;
     if (!Rt) return nullptr;
 
     /* Fast path: synchronously materialize precompiled Tier-1 -O2 ELF from .jit.cache! */
@@ -769,7 +769,7 @@ extern "C" void *rustc_jvm_osr_compile_fn(RustcJitFnDesc *Desc) {
                                                      Desc->fn_name_off, 0, &FnName)) {
                 __atomic_store_n(&Desc->compiled_fn, Cached, __ATOMIC_RELEASE);
                 __atomic_store_n(&Desc->state, 2, __ATOMIC_RELEASE);
-                jvm_osr_on_fn_compiled(Rt, FnName.c_str(), Cached);
+                lazy_jit_osr_on_fn_compiled(Rt, FnName.c_str(), Cached);
                 return Cached;
             }
             /* Cache miss -> restore state=0 to fall through to live Tier-1 engine */
@@ -796,11 +796,11 @@ extern "C" void *rustc_jvm_osr_compile_fn(RustcJitFnDesc *Desc) {
     return nullptr;
 }
 
-extern "C" int32_t rustc_jvm_osr_enter(RustcOsrLoopDesc *Desc, void *OsrState) {
+extern "C" int32_t rustc_lazy_jit_osr_enter(RustcOsrLoopDesc *Desc, void *OsrState) {
     if (!Desc) return -1;
     void *Fn = __atomic_load_n(&Desc->compiled_fn, __ATOMIC_ACQUIRE);
     if (Fn) {
-        if (RustcJvmRt *Rt = g_active_rt) {
+        if (RustcLazyJitRt *Rt = g_active_rt) {
             Rt->OsrEntries.fetch_add(1, std::memory_order_relaxed);
         }
         typedef int32_t (*OsrFnTy)(void *);
@@ -811,7 +811,7 @@ extern "C" int32_t rustc_jvm_osr_enter(RustcOsrLoopDesc *Desc, void *OsrState) {
         Desc->counter = 0x3fffffff;
         return -1;
     }
-    RustcJvmRt *Rt = g_active_rt;
+    RustcLazyJitRt *Rt = g_active_rt;
     if (!Rt) return -1;
 
     /* Fast path: synchronously enter precompiled Tier-1 -O2 OSR loop from .jit.cache! */
@@ -858,15 +858,15 @@ extern "C" int32_t rustc_jvm_osr_enter(RustcOsrLoopDesc *Desc, void *OsrState) {
 
 namespace {
 
-class JvmTlsPlugin : public ObjectLinkingLayer::Plugin {
+class LazyJitTlsPlugin : public ObjectLinkingLayer::Plugin {
 public:
-    explicit JvmTlsPlugin(RustcJvmRt *Rt) : Rt(Rt) {}
+    explicit LazyJitTlsPlugin(RustcLazyJitRt *Rt) : Rt(Rt) {}
 
     void modifyPassConfig(MaterializationResponsibility &MR,
                           jitlink::LinkGraph &G,
                           jitlink::PassConfiguration &Config) override {
         (void)MR;
-        RustcJvmRt *RtPtr = Rt;
+        RustcLazyJitRt *RtPtr = Rt;
         Config.PreFixupPasses.push_back([RtPtr](jitlink::LinkGraph &LG) -> Error {
             auto *TlsSec = LG.findSectionByName("$__TLSINFO");
             if (!TlsSec) return Error::success();
@@ -905,7 +905,7 @@ public:
                             }
                         } else {
                             SlotId = RtPtr->TlsSlots.size();
-                            RtPtr->TlsSlots.push_back(JvmTlsSlotMeta{
+                            RtPtr->TlsSlots.push_back(LazyJitTlsSlotMeta{
                                 HasDef ? SymSize : 64,
                                 HasDef ? IsZero : true,
                             });
@@ -913,7 +913,7 @@ public:
                         }
                     } else {
                         SlotId = RtPtr->TlsSlots.size();
-                        RtPtr->TlsSlots.push_back(JvmTlsSlotMeta{
+                        RtPtr->TlsSlots.push_back(LazyJitTlsSlotMeta{
                             HasDef ? SymSize : 64,
                             HasDef ? IsZero : true,
                         });
@@ -943,18 +943,18 @@ public:
     }
 
 private:
-    RustcJvmRt *Rt;
+    RustcLazyJitRt *Rt;
 };
 
-class JvmOsrPlugin : public ObjectLinkingLayer::Plugin {
+class LazyJitOsrPlugin : public ObjectLinkingLayer::Plugin {
 public:
-    explicit JvmOsrPlugin(RustcJvmRt *Rt) : Rt(Rt) {}
+    explicit LazyJitOsrPlugin(RustcLazyJitRt *Rt) : Rt(Rt) {}
 
     void modifyPassConfig(MaterializationResponsibility &MR,
                           jitlink::LinkGraph &G,
                           jitlink::PassConfiguration &Config) override {
         (void)G;
-        RustcJvmRt *RtPtr = Rt;
+        RustcLazyJitRt *RtPtr = Rt;
         void *MRKey = &MR;
         /* Keep rustc_jit_mods alive even in mini-modules with ONLY small (<20 inst)
          * functions (no FnDesc reference), so Tier-1 DefFnMap sees 100% of tiny helpers
@@ -1065,19 +1065,19 @@ public:
     }
 
 private:
-    RustcJvmRt *Rt;
+    RustcLazyJitRt *Rt;
 };
 
-class JvmCanonicalFnPlugin : public ObjectLinkingLayer::Plugin {
+class LazyJitCanonicalFnPlugin : public ObjectLinkingLayer::Plugin {
 public:
-    explicit JvmCanonicalFnPlugin(RustcJvmRt *Rt) : Rt(Rt) {}
+    explicit LazyJitCanonicalFnPlugin(RustcLazyJitRt *Rt) : Rt(Rt) {}
 
     void modifyPassConfig(MaterializationResponsibility &MR,
                           jitlink::LinkGraph &G,
                           jitlink::PassConfiguration &Config) override {
         (void)MR;
         (void)G;
-        RustcJvmRt *RtPtr = Rt;
+        RustcLazyJitRt *RtPtr = Rt;
         /* Insert at front of PostPrunePasses (BEFORE PerGraphGOTAndPLTStubsBuilder!)
          * so intra-object references to a newly-compiled function that ALREADY has a
          * canonical W^X stub redirect to the stub cleanly (with automatic PLT if >2 GiB). */
@@ -1098,7 +1098,7 @@ public:
                         if (It != RtPtr->NameToStub.end()) {
                             void *StubAddr = static_cast<void *>(
                                 RtPtr->Stubs.Stubs + static_cast<size_t>(It->second) * 8);
-                            std::string LocalName = "__rjvm_canon_" + Name;
+                            std::string LocalName = "__rljit_canon_" + Name;
                             auto &Abs = LG.addAbsoluteSymbol(
                                 LocalName, ExecutorAddr::fromPtr(StubAddr), 0,
                                 jitlink::Linkage::Strong, jitlink::Scope::Local, false);
@@ -1144,12 +1144,12 @@ public:
     }
 
 private:
-    RustcJvmRt *Rt;
+    RustcLazyJitRt *Rt;
 };
 
-class LazyJvmDefGenerator : public DefinitionGenerator {
+class LazyJitDefGenerator : public DefinitionGenerator {
 public:
-    explicit LazyJvmDefGenerator(RustcJvmRt *Rt) : Rt(Rt) {}
+    explicit LazyJitDefGenerator(RustcLazyJitRt *Rt) : Rt(Rt) {}
 
     Error tryToGenerate(LookupState &LS, LookupKind K, JITDylib &JD,
                         JITDylibLookupFlags JDLookupFlags,
@@ -1161,19 +1161,19 @@ public:
 
             if (NameStr == "__tls_get_addr") {
                 Added[KV.first] = ExecutorSymbolDef(
-                    ExecutorAddr::fromPtr(&rustc_jvm_tls_get_addr),
+                    ExecutorAddr::fromPtr(&rustc_lazy_jit_tls_get_addr),
                     JITSymbolFlags::Exported);
                 continue;
             }
             if (NameStr == "__rustc_jit_compile_fn") {
                 Added[KV.first] = ExecutorSymbolDef(
-                    ExecutorAddr::fromPtr(&rustc_jvm_osr_compile_fn),
+                    ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_compile_fn),
                     JITSymbolFlags::Exported);
                 continue;
             }
             if (NameStr == "__rustc_osr_enter") {
                 Added[KV.first] = ExecutorSymbolDef(
-                    ExecutorAddr::fromPtr(&rustc_jvm_osr_enter),
+                    ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_enter),
                     JITSymbolFlags::Exported);
                 continue;
             }
@@ -1216,7 +1216,7 @@ public:
                 int Kind = Rt->IsLazySymCb(Rt->CbCtx, NameStr.data(), NameStr.size());
                 if (Kind == 1) {
                     uint32_t StubId = 0;
-                    void *StubAddr = rustc_jvm_rt_get_or_create_stub(
+                    void *StubAddr = rustc_lazy_jit_rt_get_or_create_stub(
                         Rt, NameStr.data(), NameStr.size(), &StubId);
                     if (StubAddr) {
                         Added[KV.first] = ExecutorSymbolDef(
@@ -1242,7 +1242,7 @@ public:
             if (!Rt->IsLazySymCb && Rt->CacheMode) {
                 /* Warm cache mode: any known stub name (or unresolved Rust symbol) gets a W^X stub */
                 uint32_t StubId = 0;
-                void *StubAddr = rustc_jvm_rt_get_or_create_stub(
+                void *StubAddr = rustc_lazy_jit_rt_get_or_create_stub(
                     Rt, NameStr.data(), NameStr.size(), &StubId);
                 if (StubAddr) {
                     Added[KV.first] = ExecutorSymbolDef(
@@ -1257,10 +1257,10 @@ public:
     }
 
 private:
-    RustcJvmRt *Rt;
+    RustcLazyJitRt *Rt;
 };
 
-static bool ensure_lazy_compiler_attached(RustcJvmRt *Rt) {
+static bool ensure_lazy_compiler_attached(RustcLazyJitRt *Rt) {
     if (Rt->ResolveStubCb) return true;
     if (Rt->Finalized.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> Lock(Rt->Attach.Mu);
@@ -1271,17 +1271,17 @@ static bool ensure_lazy_compiler_attached(RustcJvmRt *Rt) {
         Rt->Attach.CompilerThread = std::thread([Rt, DriverPath, ManifestPath]() {
             void *H = dlopen(DriverPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
             if (!H) {
-                fprintf(stderr, "[rustc-jvm] lazy dlopen(%s) failed: %s\n",
+                fprintf(stderr, "[rustc-jit] lazy dlopen(%s) failed: %s\n",
                         DriverPath.c_str(), dlerror());
                 std::lock_guard<std::mutex> L(Rt->Attach.Mu);
                 Rt->Attach.Failed = true;
                 Rt->Attach.CV.notify_all();
                 return;
             }
-            auto AttachFn = reinterpret_cast<RustcJvmAttachCompilerFn>(
-                dlsym(H, "rustc_fast_jvm_attach_compiler"));
+            auto AttachFn = reinterpret_cast<RustcLazyJitAttachCompilerFn>(
+                dlsym(H, "rustc_fast_lazy_jit_attach_compiler"));
             if (!AttachFn) {
-                fprintf(stderr, "[rustc-jvm] missing rustc_fast_jvm_attach_compiler in %s\n",
+                fprintf(stderr, "[rustc-jit] missing rustc_fast_lazy_jit_attach_compiler in %s\n",
                         DriverPath.c_str());
                 std::lock_guard<std::mutex> L(Rt->Attach.Mu);
                 Rt->Attach.Failed = true;
@@ -1297,15 +1297,15 @@ static bool ensure_lazy_compiler_attached(RustcJvmRt *Rt) {
 
 } // namespace
 
-extern "C" void *rustc_jvm_resolve_from_ret_addr(uintptr_t RetAddr) {
-    RustcJvmRt *Rt = g_active_rt;
+extern "C" void *rustc_lazy_jit_resolve_from_ret_addr(uintptr_t RetAddr) {
+    RustcLazyJitRt *Rt = g_active_rt;
     if (!Rt) {
-        fprintf(stderr, "[rustc-jvm] FATAL: no active runtime in trampoline\n");
+        fprintf(stderr, "[rustc-jit] FATAL: no active runtime in trampoline\n");
         abort();
     }
     uint32_t StubId = 0;
     if (!Rt->Stubs.decodeRetAddr(RetAddr, &StubId)) {
-        fprintf(stderr, "[rustc-jvm] FATAL: bad trampoline ret_addr %p\n",
+        fprintf(stderr, "[rustc-jit] FATAL: bad trampoline ret_addr %p\n",
                 reinterpret_cast<void *>(RetAddr));
         abort();
     }
@@ -1323,7 +1323,7 @@ extern "C" void *rustc_jvm_resolve_from_ret_addr(uintptr_t RetAddr) {
             return Cur;
         }
         if (StubId >= Rt->StubToName.size()) {
-            fprintf(stderr, "[rustc-jvm] FATAL: unknown stub_id %u\n", StubId);
+            fprintf(stderr, "[rustc-jit] FATAL: unknown stub_id %u\n", StubId);
             abort();
         }
         Name = Rt->StubToName[StubId];
@@ -1338,7 +1338,7 @@ extern "C" void *rustc_jvm_resolve_from_ret_addr(uintptr_t RetAddr) {
             if (Rt->Finalized.load(std::memory_order_acquire)) {
                 pthread_exit(nullptr);
             }
-            fprintf(stderr, "[rustc-jvm] FATAL: cache miss for %s and compiler attach failed\n",
+            fprintf(stderr, "[rustc-jit] FATAL: cache miss for %s and compiler attach failed\n",
                     Name.c_str());
             abort();
         }
@@ -1353,25 +1353,25 @@ extern "C" void *rustc_jvm_resolve_from_ret_addr(uintptr_t RetAddr) {
     Rt->StubsResolved.fetch_add(1, std::memory_order_relaxed);
 
     if (!Target) {
-        fprintf(stderr, "[rustc-jvm] FATAL: failed to lazily compile symbol: %s\n", Name.c_str());
+        fprintf(stderr, "[rustc-jit] FATAL: failed to lazily compile symbol: %s\n", Name.c_str());
         abort();
     }
     Rt->Stubs.patch(StubId, Target);
     return Target;
 }
 
-extern "C" RustcJvmRt *rustc_jvm_rt_create(RustcJvmResolveStubCb ResolveStubCb,
-                                           RustcJvmIsLazySymCb IsLazySymCb,
-                                           RustcJvmResolveStaticCb ResolveStaticCb,
-                                           RustcJvmHostDlsymCb HostDlsymCb,
+extern "C" RustcLazyJitRt *rustc_lazy_jit_rt_create(RustcLazyJitResolveStubCb ResolveStubCb,
+                                           RustcLazyJitIsLazySymCb IsLazySymCb,
+                                           RustcLazyJitResolveStaticCb ResolveStaticCb,
+                                           RustcLazyJitHostDlsymCb HostDlsymCb,
                                            void *Ctx) {
     InitializeNativeTarget();
     InitializeNativeTargetAsmPrinter();
     InitializeNativeTargetAsmParser();
 
-    auto *Rt = new RustcJvmRt();
+    auto *Rt = new RustcLazyJitRt();
     Rt->StartTime = std::chrono::steady_clock::now();
-    if (getenv("RUSTC_FAST_JVM_PERF_MAP") && getenv("RUSTC_FAST_JVM_PERF_MAP")[0] == '1') {
+    if (getenv("RUSTC_FAST_LAZY_JIT_PERF_MAP") && getenv("RUSTC_FAST_LAZY_JIT_PERF_MAP")[0] == '1') {
         std::string PMap = "/tmp/perf-" + std::to_string(getpid()) + ".map";
         Rt->PerfMapFile = fopen(PMap.c_str(), "w");
         Rt->PerfMapEnabled = (Rt->PerfMapFile != nullptr);
@@ -1390,32 +1390,32 @@ extern "C" RustcJvmRt *rustc_jvm_rt_create(RustcJvmResolveStubCb ResolveStubCb,
     auto JitOrErr = LLJITBuilder().create();
     if (!JitOrErr) {
         std::string Err = toString(JitOrErr.takeError());
-        fprintf(stderr, "[rustc-jvm] LLJITBuilder::create failed: %s\n", Err.c_str());
+        fprintf(stderr, "[rustc-jit] LLJITBuilder::create failed: %s\n", Err.c_str());
         delete Rt;
         return nullptr;
     }
     Rt->JIT = std::move(*JitOrErr);
     auto &ObjLayer = static_cast<ObjectLinkingLayer &>(Rt->JIT->getObjLinkingLayer());
-    ObjLayer.addPlugin(std::make_unique<JvmCanonicalFnPlugin>(Rt));
-    ObjLayer.addPlugin(std::make_unique<JvmTlsPlugin>(Rt));
-    ObjLayer.addPlugin(std::make_unique<JvmOsrPlugin>(Rt));
+    ObjLayer.addPlugin(std::make_unique<LazyJitCanonicalFnPlugin>(Rt));
+    ObjLayer.addPlugin(std::make_unique<LazyJitTlsPlugin>(Rt));
+    ObjLayer.addPlugin(std::make_unique<LazyJitOsrPlugin>(Rt));
 
     /* 5-Dylib canonical link order for CodeJD:
      *   1. HooksJD       (__tls_get_addr, __rustc_jit_compile_fn, __rustc_osr_enter)
      *   2. CanonStubsJD  (canonical W^X Stub_F for every stub ever handed out -> fn_addr_eq!)
      *   3. CodeJD        (all compiled Tier-0 ELF .o objects)
      *   4. MainJD        (LLJIT's DynamicLibrarySearchGenerator for libc/std/exe)
-     *   5. StubsJD       (LazyJvmDefGenerator -> allocates Stub_F + records in CanonStubsJD) */
-    auto HooksJDOrErr = Rt->JIT->createJITDylib("rustc_jvm_hooks");
-    auto CanonJDOrErr = Rt->JIT->createJITDylib("rustc_jvm_canon_stubs");
-    auto CodeJDOrErr = Rt->JIT->createJITDylib("rustc_jvm_code");
-    auto StubsJDOrErr = Rt->JIT->createJITDylib("rustc_jvm_stubs");
+     *   5. StubsJD       (LazyJitDefGenerator -> allocates Stub_F + records in CanonStubsJD) */
+    auto HooksJDOrErr = Rt->JIT->createJITDylib("rustc_lazy_jit_hooks");
+    auto CanonJDOrErr = Rt->JIT->createJITDylib("rustc_lazy_jit_canon_stubs");
+    auto CodeJDOrErr = Rt->JIT->createJITDylib("rustc_lazy_jit_code");
+    auto StubsJDOrErr = Rt->JIT->createJITDylib("rustc_lazy_jit_stubs");
     if (!HooksJDOrErr || !CanonJDOrErr || !CodeJDOrErr || !StubsJDOrErr) {
         if (!HooksJDOrErr) consumeError(HooksJDOrErr.takeError());
         if (!CanonJDOrErr) consumeError(CanonJDOrErr.takeError());
         if (!CodeJDOrErr) consumeError(CodeJDOrErr.takeError());
         if (!StubsJDOrErr) consumeError(StubsJDOrErr.takeError());
-        fprintf(stderr, "[rustc-jvm] createJITDylib failed\n");
+        fprintf(stderr, "[rustc-jit] createJITDylib failed\n");
         delete Rt;
         return nullptr;
     }
@@ -1426,17 +1426,17 @@ extern "C" RustcJvmRt *rustc_jvm_rt_create(RustcJvmResolveStubCb ResolveStubCb,
 
     SymbolMap HookOverrides;
     HookOverrides[Rt->JIT->mangleAndIntern("__tls_get_addr")] = ExecutorSymbolDef(
-        ExecutorAddr::fromPtr(&rustc_jvm_tls_get_addr), JITSymbolFlags::Exported);
+        ExecutorAddr::fromPtr(&rustc_lazy_jit_tls_get_addr), JITSymbolFlags::Exported);
     HookOverrides[Rt->JIT->mangleAndIntern("__rustc_jit_compile_fn")] = ExecutorSymbolDef(
-        ExecutorAddr::fromPtr(&rustc_jvm_osr_compile_fn), JITSymbolFlags::Exported);
+        ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_compile_fn), JITSymbolFlags::Exported);
     HookOverrides[Rt->JIT->mangleAndIntern("__rustc_osr_enter")] = ExecutorSymbolDef(
-        ExecutorAddr::fromPtr(&rustc_jvm_osr_enter), JITSymbolFlags::Exported);
+        ExecutorAddr::fromPtr(&rustc_lazy_jit_osr_enter), JITSymbolFlags::Exported);
     if (Error Err = Rt->HooksJD->define(absoluteSymbols(std::move(HookOverrides)))) {
-        fprintf(stderr, "[rustc-jvm] failed to define HooksJD hooks: %s\n",
+        fprintf(stderr, "[rustc-jit] failed to define HooksJD hooks: %s\n",
                 toString(std::move(Err)).c_str());
     }
 
-    Rt->StubsJD->addGenerator(std::make_unique<LazyJvmDefGenerator>(Rt));
+    Rt->StubsJD->addGenerator(std::make_unique<LazyJitDefGenerator>(Rt));
     Rt->CodeJD->setLinkOrder(
         {
             {Rt->HooksJD, JITDylibLookupFlags::MatchAllSymbols},
@@ -1450,23 +1450,23 @@ extern "C" RustcJvmRt *rustc_jvm_rt_create(RustcJvmResolveStubCb ResolveStubCb,
     static std::once_flag AtExitOnce;
     std::call_once(AtExitOnce, []() {
         atexit([]() {
-            if (RustcJvmRt *Active = g_active_rt) {
-                rustc_jvm_rt_destroy(Active);
+            if (RustcLazyJitRt *Active = g_active_rt) {
+                rustc_lazy_jit_rt_destroy(Active);
             }
         });
     });
     return Rt;
 }
 
-extern "C" void rustc_jvm_rt_set_cache_path(RustcJvmRt *Rt, const char *CachePath) {
+extern "C" void rustc_lazy_jit_rt_set_cache_path(RustcLazyJitRt *Rt, const char *CachePath) {
     if (!Rt || !CachePath) return;
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
     Rt->CachePath = CachePath;
 }
 
-static void merge_so_miss_into_cache(RustcJvmRt *Rt, const char *CachePath);
+static void merge_so_miss_into_cache(RustcLazyJitRt *Rt, const char *CachePath);
 
-extern "C" void rustc_jvm_rt_destroy(RustcJvmRt *Rt) {
+extern "C" void rustc_lazy_jit_rt_destroy(RustcLazyJitRt *Rt) {
     if (!Rt) return;
     if (Rt->Finalized.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -1483,14 +1483,14 @@ extern "C" void rustc_jvm_rt_destroy(RustcJvmRt *Rt) {
                           Rt->NewTier0Objs.load(std::memory_order_relaxed) > 0 ||
                           Rt->NewTier1Objs.load(std::memory_order_relaxed) >= 16;
         if (ShouldSave) {
-            rustc_jvm_rt_save_cache(Rt, Rt->CachePath.c_str());
+            rustc_lazy_jit_rt_save_cache(Rt, Rt->CachePath.c_str());
         }
     }
-    if (getenv("RUSTC_FAST_JVM_STATS") && getenv("RUSTC_FAST_JVM_STATS")[0] == '1') {
-        rustc_jvm_rt_print_stats(Rt);
+    if (getenv("RUSTC_FAST_LAZY_JIT_STATS") && getenv("RUSTC_FAST_LAZY_JIT_STATS")[0] == '1') {
+        rustc_lazy_jit_rt_print_stats(Rt);
         if (Rt->CacheMode) {
             fprintf(stderr,
-                    "[rustc-jvm] cache_hit=true cached_objs=%u tier1_cached=%u "
+                    "[rustc-jit] cache_hit=true cached_objs=%u tier1_cached=%u "
                     "tier1_hits=%llu tier1_misses=%llu | "
                     "cache_read=%.2fms add_objs=%.2fms tier1_link=%.2fms main_exec=%.2fms\n",
                     Rt->CachedObjsCount,
@@ -1525,13 +1525,13 @@ extern "C" void rustc_jvm_rt_destroy(RustcJvmRt *Rt) {
     if (g_active_rt == Rt) g_active_rt = nullptr;
 }
 
-extern "C" void rustc_jvm_rt_shutdown_active(void) {
-    if (RustcJvmRt *Active = g_active_rt) {
-        rustc_jvm_rt_destroy(Active);
+extern "C" void rustc_lazy_jit_rt_shutdown_active(void) {
+    if (RustcLazyJitRt *Active = g_active_rt) {
+        rustc_lazy_jit_rt_destroy(Active);
     }
 }
 
-static int add_object_impl(RustcJvmRt *Rt,
+static int add_object_impl(RustcLazyJitRt *Rt,
                            const uint8_t *Buf,
                            size_t Len,
                            const char *Name,
@@ -1539,13 +1539,13 @@ static int add_object_impl(RustcJvmRt *Rt,
     if (!Rt || !Buf || Len == 0)
         return -1;
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
-    std::string ObjName = Name ? std::string(Name) : std::string("jvm_obj");
+    std::string ObjName = Name ? std::string(Name) : std::string("lazy_jit_obj");
     auto MB = MemoryBuffer::getMemBufferCopy(
         StringRef(reinterpret_cast<const char *>(Buf), Len), ObjName);
     Error Err = Rt->JIT->addObjectFile(*Rt->CodeJD, std::move(MB));
     if (Err) {
         std::string Msg = toString(std::move(Err));
-        fprintf(stderr, "[rustc-jvm] addObjectFile(%s) failed: %s\n",
+        fprintf(stderr, "[rustc-jit] addObjectFile(%s) failed: %s\n",
                 ObjName.c_str(), Msg.c_str());
         return -1;
     }
@@ -1561,14 +1561,14 @@ static int add_object_impl(RustcJvmRt *Rt,
     return 0;
 }
 
-extern "C" int rustc_jvm_rt_add_object(RustcJvmRt *Rt,
+extern "C" int rustc_lazy_jit_rt_add_object(RustcLazyJitRt *Rt,
                                        const uint8_t *Buf,
                                        size_t Len,
                                        const char *Name) {
     return add_object_impl(Rt, Buf, Len, Name, /*MarkDirty=*/true);
 }
 
-extern "C" int rustc_jvm_rt_is_defined(RustcJvmRt *Rt, const char *Name) {
+extern "C" int rustc_lazy_jit_rt_is_defined(RustcLazyJitRt *Rt, const char *Name) {
     if (!Rt || !Name)
         return 0;
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
@@ -1587,7 +1587,7 @@ extern "C" int rustc_jvm_rt_is_defined(RustcJvmRt *Rt, const char *Name) {
     return FlagsOrErr->empty() ? 0 : 1;
 }
 
-extern "C" void *rustc_jvm_rt_lookup(RustcJvmRt *Rt, const char *Name) {
+extern "C" void *rustc_lazy_jit_rt_lookup(RustcLazyJitRt *Rt, const char *Name) {
     if (!Rt || !Name)
         return nullptr;
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
@@ -1599,19 +1599,19 @@ extern "C" void *rustc_jvm_rt_lookup(RustcJvmRt *Rt, const char *Name) {
         Rt->JIT->mangleAndIntern(Name));
     if (!SymOrErr) {
         std::string Msg = toString(SymOrErr.takeError());
-        fprintf(stderr, "[rustc-jvm] lookup(%s) failed: %s\n", Name, Msg.c_str());
+        fprintf(stderr, "[rustc-jit] lookup(%s) failed: %s\n", Name, Msg.c_str());
         return nullptr;
     }
     void *Addr = SymOrErr->getAddress().toPtr<void *>();
     Rt->CompiledSyms[Name] = Addr;
-    static bool Trace = (getenv("RUSTC_FAST_JVM_TRACE") && getenv("RUSTC_FAST_JVM_TRACE")[0] == '1');
+    static bool Trace = (getenv("RUSTC_FAST_LAZY_JIT_TRACE") && getenv("RUSTC_FAST_LAZY_JIT_TRACE")[0] == '1');
     if (Trace) {
-        fprintf(stderr, "[jvm-sym] %p %s\n", Addr, Name);
+        fprintf(stderr, "[lazy_jit-sym] %p %s\n", Addr, Name);
     }
     return Addr;
 }
 
-extern "C" void *rustc_jvm_rt_get_or_create_stub(RustcJvmRt *Rt,
+extern "C" void *rustc_lazy_jit_rt_get_or_create_stub(RustcLazyJitRt *Rt,
                                                  const char *Name,
                                                  size_t Len,
                                                  uint32_t *OutStubId) {
@@ -1647,12 +1647,12 @@ extern "C" void *rustc_jvm_rt_get_or_create_stub(RustcJvmRt *Rt,
     return Addr;
 }
 
-extern "C" void rustc_jvm_rt_patch_stub(RustcJvmRt *Rt, uint32_t StubId, void *Addr) {
+extern "C" void rustc_lazy_jit_rt_patch_stub(RustcLazyJitRt *Rt, uint32_t StubId, void *Addr) {
     if (!Rt) return;
     Rt->Stubs.patch(StubId, Addr);
 }
 
-extern "C" void rustc_jvm_rt_patch_stub_by_name(RustcJvmRt *Rt,
+extern "C" void rustc_lazy_jit_rt_patch_stub_by_name(RustcLazyJitRt *Rt,
                                                 const char *Name,
                                                 size_t Len,
                                                 void *Addr) {
@@ -1666,7 +1666,7 @@ extern "C" void rustc_jvm_rt_patch_stub_by_name(RustcJvmRt *Rt,
     }
 }
 
-extern "C" void rustc_jvm_rt_register_osr_module(RustcJvmRt *Rt, const void *ModDesc) {
+extern "C" void rustc_lazy_jit_rt_register_osr_module(RustcLazyJitRt *Rt, const void *ModDesc) {
     if (!Rt || !ModDesc) return;
     const auto *Desc = static_cast<const RustcJitModuleDesc *>(ModDesc);
     RustcJitRegisterModFn RegFn = nullptr;
@@ -1680,7 +1680,7 @@ extern "C" void rustc_jvm_rt_register_osr_module(RustcJvmRt *Rt, const void *Mod
     if (RegFn) RegFn(Desc);
 }
 
-extern "C" void rustc_jvm_rt_set_entry_meta(RustcJvmRt *Rt,
+extern "C" void rustc_lazy_jit_rt_set_entry_meta(RustcLazyJitRt *Rt,
                                             const char *StartSym,
                                             const char *MainSym,
                                             uint8_t Sigpipe) {
@@ -1691,10 +1691,10 @@ extern "C" void rustc_jvm_rt_set_entry_meta(RustcJvmRt *Rt,
     Rt->Sigpipe = Sigpipe;
 }
 
-extern "C" void rustc_jvm_rt_attach_callbacks(RustcJvmRt *Rt,
-                                              RustcJvmResolveStubCb ResolveStubCb,
-                                              RustcJvmIsLazySymCb IsLazySymCb,
-                                              RustcJvmResolveStaticCb ResolveStaticCb,
+extern "C" void rustc_lazy_jit_rt_attach_callbacks(RustcLazyJitRt *Rt,
+                                              RustcLazyJitResolveStubCb ResolveStubCb,
+                                              RustcLazyJitIsLazySymCb IsLazySymCb,
+                                              RustcLazyJitResolveStaticCb ResolveStaticCb,
                                               void *Ctx) {
     if (!Rt) return;
     {
@@ -1716,11 +1716,11 @@ static bool run_cmd_quiet(const char *const *Argv, bool Quiet = true);
 static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
                                       std::vector<uint8_t> &OutMerged) {
     if (Objs.size() <= 1) return false;
-    if (getenv("RUSTC_FAST_JVM_NO_COALESCE") && getenv("RUSTC_FAST_JVM_NO_COALESCE")[0] == '1') {
+    if (getenv("RUSTC_FAST_LAZY_JIT_NO_COALESCE") && getenv("RUSTC_FAST_LAZY_JIT_NO_COALESCE")[0] == '1') {
         return false;
     }
 
-    char DirTmpl[] = "/tmp/rjvm_merge_XXXXXX";
+    char DirTmpl[] = "/tmp/rljit_merge_XXXXXX";
     char *Dir = mkdtemp(DirTmpl);
     if (!Dir) return false;
     std::string DirStr(Dir);
@@ -1733,7 +1733,7 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
         return false;
     }
 
-    bool MergeOntoExisting = (Objs[0].Name == "jvm_merged");
+    bool MergeOntoExisting = (Objs[0].Name == "lazy_jit_merged");
     bool WriteOk = true;
     for (size_t i = 0; i < Objs.size(); ++i) {
         std::string P = DirStr + "/" + std::to_string(i) + ".o";
@@ -1746,7 +1746,7 @@ static bool coalesce_objs_relocatable(const std::vector<RecordedObj> &Objs,
         fclose(OF);
         if (MergeOntoExisting && i > 0) {
             /* Weaken newly added miss objects so any symbol already defined in
-             * jvm_merged (STB_GLOBAL) wins cleanly during `ld.lld -r` without
+             * lazy_jit_merged (STB_GLOBAL) wins cleanly during `ld.lld -r` without
              * duplicate symbol errors! */
             std::string WP = DirStr + "/" + std::to_string(i) + ".w.o";
             const char *Oc1[] = {"llvm-objcopy", "--weaken", P.c_str(), WP.c_str(), nullptr};
@@ -1866,16 +1866,16 @@ static bool scan_elf_obj_syms(const std::string &Path,
     return true;
 }
 
-static void build_native_so_cache(RustcJvmRt *Rt,
+static void build_native_so_cache(RustcLazyJitRt *Rt,
                                   const char *CachePath,
                                   const struct stat &ExeSt) {
-    if (getenv("RUSTC_FAST_JVM_NO_SO") && getenv("RUSTC_FAST_JVM_NO_SO")[0] == '1') {
+    if (getenv("RUSTC_FAST_LAZY_JIT_NO_SO") && getenv("RUSTC_FAST_LAZY_JIT_NO_SO")[0] == '1') {
         return;
     }
     if (!Rt || Rt->RecordedObjs.empty()) {
         return;
     }
-    bool Stats = (getenv("RUSTC_FAST_JVM_STATS") && getenv("RUSTC_FAST_JVM_STATS")[0] == '1');
+    bool Stats = (getenv("RUSTC_FAST_LAZY_JIT_STATS") && getenv("RUSTC_FAST_LAZY_JIT_STATS")[0] == '1');
     auto T0 = std::chrono::steady_clock::now();
 
     std::string CacheStr(CachePath);
@@ -1890,7 +1890,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
     std::string MetaPath = BaseStr + ".jit.so.meta";
     std::string MetaTmp = MetaPath + ".tmp." + std::to_string(getpid());
 
-    char DirTmpl[] = "/tmp/rjvm_so_XXXXXX";
+    char DirTmpl[] = "/tmp/rljit_so_XXXXXX";
     char *Dir = mkdtemp(DirTmpl);
     if (!Dir) return;
     std::string DirStr(Dir);
@@ -1926,7 +1926,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                 TempFiles.push_back(WeakP);
                 WeakPaths.push_back(std::move(WeakP));
             } else if (Stats) {
-                fprintf(stderr, "[rustc-jvm] so-cache: objcopy --weaken failed on obj %zu\n", oi);
+                fprintf(stderr, "[rustc-jit] so-cache: objcopy --weaken failed on obj %zu\n", oi);
             }
         }
     }
@@ -1964,7 +1964,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                     TempFiles.push_back(Tier1Path);
                 } else {
                     if (Stats) {
-                        fprintf(stderr, "[rustc-jvm] so-cache: tier1 ld -r failed (count=%zu)\n", Tier1Count);
+                        fprintf(stderr, "[rustc-jit] so-cache: tier1 ld -r failed (count=%zu)\n", Tier1Count);
                     }
                     Ok = false;
                 }
@@ -2000,7 +2000,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                 S.find('@') != std::string::npos || S.find('"') != std::string::npos ||
                 S == "_GLOBAL_OFFSET_TABLE_" || S == "__tls_get_addr" ||
                 S == "__rustc_osr_enter" || S == "__rustc_jit_compile_fn" ||
-                S == "__rustc_jvm_so_lazy_trampoline") {
+                S == "__rustc_lazy_jit_so_lazy_trampoline") {
                 continue;
             }
             if (!Rt->SoMissMode && Rt->HostDlsymCb && Rt->HostDlsymCb(S.c_str())) continue;
@@ -2009,7 +2009,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                 auto FIt = Rt->ExeSymIsFunc.find(S);
                 if (FIt == Rt->ExeSymIsFunc.end() || !FIt->second) {
                     if (Stats) {
-                        fprintf(stderr, "[rustc-jvm] so-cache: skipping .so due to hidden exe data sym %s\n",
+                        fprintf(stderr, "[rustc-jit] so-cache: skipping .so due to hidden exe data sym %s\n",
                                 S.c_str());
                     }
                     HasNonFuncExeSym = true;
@@ -2042,26 +2042,26 @@ static void build_native_so_cache(RustcJvmRt *Rt,
             } else {
                 TempFiles.push_back(StubsSPath);
                 fprintf(SF, ".section .data\n.p2align 3\n");
-                fprintf(SF, ".globl __rjvm_so_start_ptr\n__rjvm_so_start_ptr: .quad %s\n",
+                fprintf(SF, ".globl __rljit_so_start_ptr\n__rljit_so_start_ptr: .quad %s\n",
                         Rt->StartSym.c_str());
-                fprintf(SF, ".globl __rjvm_so_main_ptr\n__rjvm_so_main_ptr: .quad %s\n",
+                fprintf(SF, ".globl __rljit_so_main_ptr\n__rljit_so_main_ptr: .quad %s\n",
                         Rt->MainSym.c_str());
-                fprintf(SF, ".globl __rjvm_so_exe_count\n__rjvm_so_exe_count: .quad %zu\n", ExeSyms.size());
-                fprintf(SF, ".globl __rjvm_so_exe_got\n__rjvm_so_exe_got:\n.Lexe_got:\n");
+                fprintf(SF, ".globl __rljit_so_exe_count\n__rljit_so_exe_count: .quad %zu\n", ExeSyms.size());
+                fprintf(SF, ".globl __rljit_so_exe_got\n__rljit_so_exe_got:\n.Lexe_got:\n");
                 if (!ExeSyms.empty()) {
                     fprintf(SF, "  .zero %zu\n", ExeSyms.size() * 8);
                 }
-                fprintf(SF, ".globl __rjvm_so_exe_names\n__rjvm_so_exe_names:\n");
+                fprintf(SF, ".globl __rljit_so_exe_names\n__rljit_so_exe_names:\n");
                 for (size_t j = 0; j < ExeSyms.size(); ++j) {
                     fprintf(SF, "  .quad .Lexe_s%zu\n", j);
                 }
 
-                fprintf(SF, ".globl __rjvm_so_lazy_count\n__rjvm_so_lazy_count: .quad %zu\n", LazySyms.size());
-                fprintf(SF, ".globl __rjvm_so_lazy_got\n__rjvm_so_lazy_got:\n.Llazy_got:\n");
+                fprintf(SF, ".globl __rljit_so_lazy_count\n__rljit_so_lazy_count: .quad %zu\n", LazySyms.size());
+                fprintf(SF, ".globl __rljit_so_lazy_got\n__rljit_so_lazy_got:\n.Llazy_got:\n");
                 for (size_t i = 0; i < LazySyms.size(); ++i) {
                     fprintf(SF, "  .quad .Llazy_slow_%zu\n", i);
                 }
-                fprintf(SF, ".globl __rjvm_so_lazy_names\n__rjvm_so_lazy_names:\n");
+                fprintf(SF, ".globl __rljit_so_lazy_names\n__rljit_so_lazy_names:\n");
                 for (size_t i = 0; i < LazySyms.size(); ++i) {
                     fprintf(SF, "  .quad .Llazy_s%zu\n", i);
                 }
@@ -2082,7 +2082,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                 for (size_t i = 0; i < LazySyms.size(); ++i) {
                     fprintf(SF, ".globl %s\n.type %s, @function\n%s:\n  jmp *.Llazy_got+%zu(%%rip)\n",
                             LazySyms[i].c_str(), LazySyms[i].c_str(), LazySyms[i].c_str(), i * 8);
-                    fprintf(SF, ".Llazy_slow_%zu:\n  pushq $%zu\n  jmp __rustc_jvm_so_lazy_trampoline@PLT\n", i, i);
+                    fprintf(SF, ".Llazy_slow_%zu:\n  pushq $%zu\n  jmp __rustc_lazy_jit_so_lazy_trampoline@PLT\n", i, i);
                 }
 
                 /* Pre-wire all cached Tier-1 OSR loops in .init_array so OSR enters on iter #1! */
@@ -2117,7 +2117,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
         const char *AsArgs[] = {"as", "--64", "-o", StubsOPath.c_str(), StubsSPath.c_str(), nullptr};
         Ok = run_cmd_quiet(AsArgs, !Stats);
         if (Ok) TempFiles.push_back(StubsOPath);
-        else if (Stats) fprintf(stderr, "[rustc-jvm] so-cache: as failed\n");
+        else if (Stats) fprintf(stderr, "[rustc-jit] so-cache: as failed\n");
     }
 
     if (Ok) {
@@ -2141,7 +2141,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
             return run_cmd_quiet(LinkArgs.data(), !Stats);
         };
         Ok = tryLink("mold") || tryLink("ld.lld");
-        if (!Ok && Stats) fprintf(stderr, "[rustc-jvm] so-cache: mold/ld.lld -shared failed\n");
+        if (!Ok && Stats) fprintf(stderr, "[rustc-jit] so-cache: mold/ld.lld -shared failed\n");
     }
 
     if (Ok) {
@@ -2163,7 +2163,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
                 auto ElapsedMs = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - T0).count() / 1000.0;
                 fprintf(stderr,
-                        "[rustc-jvm] so-cache built: %s (tier1=%zu osr_wired=%zu exe_syms=%zu lazy_syms=%zu time=%.1fms)\n",
+                        "[rustc-jit] so-cache built: %s (tier1=%zu osr_wired=%zu exe_syms=%zu lazy_syms=%zu time=%.1fms)\n",
                         SoPath.c_str(), Tier1Count, OsrWiredCount, ExeSymCount, LazySymCount, ElapsedMs);
             }
         } else {
@@ -2179,7 +2179,7 @@ static void build_native_so_cache(RustcJvmRt *Rt,
     rmdir(DirStr.c_str());
 }
 
-extern "C" int rustc_jvm_rt_save_cache(RustcJvmRt *Rt, const char *CachePath) {
+extern "C" int rustc_lazy_jit_rt_save_cache(RustcLazyJitRt *Rt, const char *CachePath) {
     if (!Rt || !CachePath || !CachePath[0]) return -1;
     std::lock_guard<std::recursive_mutex> Lock(Rt->JitMu);
     if (!Rt->CacheDirty || Rt->StartSym.empty() || Rt->MainSym.empty() || Rt->RecordedObjs.empty()) {
@@ -2196,7 +2196,7 @@ extern "C" int rustc_jvm_rt_save_cache(RustcJvmRt *Rt, const char *CachePath) {
         std::vector<uint8_t> MergedBytes;
         if (coalesce_objs_relocatable(Rt->RecordedObjs, MergedBytes)) {
             Rt->RecordedObjs.clear();
-            Rt->RecordedObjs.push_back(RecordedObj{"jvm_merged", std::move(MergedBytes)});
+            Rt->RecordedObjs.push_back(RecordedObj{"lazy_jit_merged", std::move(MergedBytes)});
         }
     }
 
@@ -2267,12 +2267,12 @@ extern "C" int rustc_jvm_rt_save_cache(RustcJvmRt *Rt, const char *CachePath) {
     return 0;
 }
 
-extern "C" int rustc_jvm_rt_run_cached(const char *CachePath,
+extern "C" int rustc_lazy_jit_rt_run_cached(const char *CachePath,
                                        const char *ManifestPath,
                                        const char *DriverPath,
                                        int Argc,
                                        char **Argv,
-                                       RustcJvmHostDlsymCb HostDlsym) {
+                                       RustcLazyJitHostDlsymCb HostDlsym) {
     if (!CachePath || !CachePath[0]) return -2;
 
     auto TRead0 = std::chrono::steady_clock::now();
@@ -2369,7 +2369,7 @@ extern "C" int rustc_jvm_rt_run_cached(const char *CachePath,
     fclose(F);
     auto TRead1 = std::chrono::steady_clock::now();
 
-    RustcJvmRt *Rt = rustc_jvm_rt_create(nullptr, nullptr, nullptr, HostDlsym, nullptr);
+    RustcLazyJitRt *Rt = rustc_lazy_jit_rt_create(nullptr, nullptr, nullptr, HostDlsym, nullptr);
     if (!Rt) return -2;
     Rt->CacheReadUs.store(
         std::chrono::duration_cast<std::chrono::microseconds>(TRead1 - TRead0).count(),
@@ -2396,7 +2396,7 @@ extern "C" int rustc_jvm_rt_run_cached(const char *CachePath,
     auto TAdd0 = std::chrono::steady_clock::now();
     for (const RecordedObj &Obj : Objs) {
         if (add_object_impl(Rt, Obj.Bytes.data(), Obj.Bytes.size(), Obj.Name.c_str(), false) != 0) {
-            rustc_jvm_rt_destroy(Rt);
+            rustc_lazy_jit_rt_destroy(Rt);
             return -2;
         }
     }
@@ -2406,16 +2406,16 @@ extern "C" int rustc_jvm_rt_run_cached(const char *CachePath,
         std::memory_order_relaxed);
 
     auto TMain0 = std::chrono::steady_clock::now();
-    void *StartAddr = rustc_jvm_rt_lookup(Rt, StartSym.c_str());
+    void *StartAddr = rustc_lazy_jit_rt_lookup(Rt, StartSym.c_str());
     if (!StartAddr) {
-        rustc_jvm_rt_destroy(Rt);
+        rustc_lazy_jit_rt_destroy(Rt);
         return -2;
     }
 
-    void *MainAddr = rustc_jvm_rt_lookup(Rt, MainSym.c_str());
+    void *MainAddr = rustc_lazy_jit_rt_lookup(Rt, MainSym.c_str());
     if (!MainAddr) {
         uint32_t MainStubId = 0;
-        MainAddr = rustc_jvm_rt_get_or_create_stub(Rt, MainSym.data(), MainSym.size(), &MainStubId);
+        MainAddr = rustc_lazy_jit_rt_get_or_create_stub(Rt, MainSym.data(), MainSym.size(), &MainStubId);
     }
 
     typedef intptr_t (*LangStartFn)(const void *, intptr_t, const uint8_t *const *, uint8_t);
@@ -2430,11 +2430,11 @@ extern "C" int rustc_jvm_rt_run_cached(const char *CachePath,
         std::chrono::duration_cast<std::chrono::microseconds>(TMain1 - TMain0).count(),
         std::memory_order_relaxed);
 
-    rustc_jvm_rt_destroy(Rt);
+    rustc_lazy_jit_rt_destroy(Rt);
     return static_cast<int>(Rc);
 }
 
-static void merge_so_miss_into_cache(RustcJvmRt *Rt, const char *CachePath) {
+static void merge_so_miss_into_cache(RustcLazyJitRt *Rt, const char *CachePath) {
     if (!Rt || !CachePath || !CachePath[0] || Rt->RecordedObjs.empty()) return;
     FILE *F = fopen(CachePath, "rb");
     if (!F) return;
@@ -2535,13 +2535,13 @@ static void merge_so_miss_into_cache(RustcJvmRt *Rt, const char *CachePath) {
         Rt->RecordedTier1Objs = std::move(OldT1);
     }
     Rt->CacheDirty = true;
-    rustc_jvm_rt_save_cache(Rt, CachePath);
+    rustc_lazy_jit_rt_save_cache(Rt, CachePath);
 }
 
 static std::mutex g_so_miss_mu;
-static RustcJvmRt *g_so_miss_rt = nullptr;
+static RustcLazyJitRt *g_so_miss_rt = nullptr;
 static void *g_so_miss_handle = nullptr;
-static RustcJvmHostDlsymCb g_so_miss_orig_dlsym = nullptr;
+static RustcLazyJitHostDlsymCb g_so_miss_orig_dlsym = nullptr;
 static std::unordered_set<std::string> g_so_miss_lazy_set;
 
 static void *so_miss_host_dlsym(const char *Name) {
@@ -2561,15 +2561,15 @@ static void *so_miss_host_dlsym(const char *Name) {
     return dlsym(RTLD_DEFAULT, Name);
 }
 
-extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
+extern "C" void *rustc_lazy_jit_rt_resolve_so_miss(const char *ManifestPath,
                                               const char *DriverPath,
                                               void *SoHandle,
                                               const char *SymName,
-                                              RustcJvmHostDlsymCb HostDlsym) {
+                                              RustcLazyJitHostDlsymCb HostDlsym) {
     if (!ManifestPath || !DriverPath || !SymName || !SymName[0]) {
         return nullptr;
     }
-    RustcJvmRt *Rt = nullptr;
+    RustcLazyJitRt *Rt = nullptr;
     {
         std::lock_guard<std::mutex> Lock(g_so_miss_mu);
         if (!g_so_miss_rt) {
@@ -2577,8 +2577,8 @@ extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
             g_so_miss_orig_dlsym = HostDlsym;
             g_so_miss_lazy_set.clear();
             if (SoHandle) {
-                auto *CntP = static_cast<uint64_t *>(dlsym(SoHandle, "__rjvm_so_lazy_count"));
-                auto **Names = static_cast<const char **>(dlsym(SoHandle, "__rjvm_so_lazy_names"));
+                auto *CntP = static_cast<uint64_t *>(dlsym(SoHandle, "__rljit_so_lazy_count"));
+                auto **Names = static_cast<const char **>(dlsym(SoHandle, "__rljit_so_lazy_names"));
                 if (CntP && Names) {
                     g_so_miss_lazy_set.reserve(*CntP);
                     for (uint64_t i = 0; i < *CntP; ++i) {
@@ -2586,7 +2586,7 @@ extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
                     }
                 }
             }
-            g_so_miss_rt = rustc_jvm_rt_create(nullptr, nullptr, nullptr, so_miss_host_dlsym, nullptr);
+            g_so_miss_rt = rustc_lazy_jit_rt_create(nullptr, nullptr, nullptr, so_miss_host_dlsym, nullptr);
             if (!g_so_miss_rt) {
                 return nullptr;
             }
@@ -2594,7 +2594,7 @@ extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
             g_so_miss_rt->SoMissMode = true;
             g_so_miss_rt->Attach.ManifestPath = ManifestPath;
             g_so_miss_rt->Attach.DriverPath = DriverPath;
-            if (const char *EnvC = getenv("RUSTC_FAST_JVM_CACHE"); EnvC && EnvC[0]) {
+            if (const char *EnvC = getenv("RUSTC_FAST_LAZY_JIT_CACHE"); EnvC && EnvC[0]) {
                 g_so_miss_rt->CachePath = EnvC;
             } else {
                 char ExeBuf[PATH_MAX];
@@ -2618,8 +2618,8 @@ extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
             return It->second;
         }
     }
-    if (const char *S = getenv("RUSTC_FAST_JVM_STATS"); S && S[0] == '1') {
-        fprintf(stderr, "[rustc-jvm] so_miss: %s\n", SymName);
+    if (const char *S = getenv("RUSTC_FAST_LAZY_JIT_STATS"); S && S[0] == '1') {
+        fprintf(stderr, "[rustc-jit] so_miss: %s\n", SymName);
     }
     void *Addr = Rt->ResolveStubCb(Rt->CbCtx, 0, SymName, std::strlen(SymName));
     if (Addr) {
@@ -2629,12 +2629,12 @@ extern "C" void *rustc_jvm_rt_resolve_so_miss(const char *ManifestPath,
     return Addr;
 }
 
-extern "C" void rustc_jvm_rt_print_stats(RustcJvmRt *Rt) {
+extern "C" void rustc_lazy_jit_rt_print_stats(RustcLazyJitRt *Rt) {
     if (!Rt) return;
     auto ElapsedMs = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - Rt->StartTime).count() / 1000.0;
     fprintf(stderr,
-            "[rustc-jvm] stubs_created=%llu stubs_resolved=%llu objs=%llu osr_entries=%llu "
+            "[rustc-jit] stubs_created=%llu stubs_resolved=%llu objs=%llu osr_entries=%llu "
             "resolve_time=%.2fms total_rt=%.2fms\n",
             (unsigned long long)Rt->StubsCreated.load(),
             (unsigned long long)Rt->StubsResolved.load(),

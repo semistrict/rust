@@ -1085,7 +1085,7 @@ fn static_visibility<'tcx>(
                     | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM,
             ) {
                 *can_be_internalized = false;
-                if tcx.sess.opts.fast_jvm() {
+                if tcx.sess.opts.fast_lazy_jit() {
                     return Visibility::Default;
                 }
             }
@@ -1259,7 +1259,7 @@ fn mono_item_visibility<'tcx>(
                 | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM,
         ) {
             *can_be_internalized = false;
-            if tcx.sess.opts.fast_jvm() {
+            if tcx.sess.opts.fast_lazy_jit() {
                 return Visibility::Default;
             }
         }

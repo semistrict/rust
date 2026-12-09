@@ -527,7 +527,9 @@ fn diagnostic_handler_callback_inner(
                     dcx.emit_err(FromLlvmDiag { message });
                 }
                 llvm::DiagnosticSeverity::Warning => {
-                    dcx.emit_warn(FromLlvmDiag { message });
+                    if !message.contains("TPDE compilation failed") {
+                        dcx.emit_warn(FromLlvmDiag { message });
+                    }
                 }
                 _ => {}
             };

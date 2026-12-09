@@ -8,17 +8,17 @@
  *     -> rsp is now 16n, [rsp + 0] = slow_thunk_i + 6, [rsp + 8] = caller_ret.
  *
  * We save ALL SysV AMD64 caller-saved GPRs and XMM0..XMM7, call
- *   void *target = rustc_jvm_resolve_from_ret_addr(slow_thunk_i + 6);
+ *   void *target = rustc_lazy_jit_resolve_from_ret_addr(slow_thunk_i + 6);
  * overwrite [rsp_entry + 0] with `target`, restore ALL registers verbatim,
  * and execute `ret` to tail-jump straight to `target` with [rsp] = caller_ret
  * and every single register and stack byte identical to a direct call.
  */
 
     .text
-    .globl rustc_jvm_lazy_trampoline_common
-    .type rustc_jvm_lazy_trampoline_common, @function
+    .globl rustc_lazy_jit_lazy_trampoline_common
+    .type rustc_lazy_jit_lazy_trampoline_common, @function
     .p2align 4
-rustc_jvm_lazy_trampoline_common:
+rustc_lazy_jit_lazy_trampoline_common:
     .cfi_startproc
     /* Save 9 caller-saved GPRs (72 bytes) + 8-byte pad = 80 bytes -> rsp stays 16-aligned */
     pushq %rax
@@ -54,7 +54,7 @@ rustc_jvm_lazy_trampoline_common:
 
     /* Load slow_thunk return address from [rsp + 208] */
     movq 208(%rsp), %rdi
-    call rustc_jvm_resolve_from_ret_addr@PLT
+    call rustc_lazy_jit_resolve_from_ret_addr@PLT
 
     /* Replace [rsp + 208] with resolved target address for tail `ret` */
     movq %rax, 208(%rsp)
@@ -92,6 +92,6 @@ rustc_jvm_lazy_trampoline_common:
     /* Tail-jump to target without clobbering any register! */
     ret
     .cfi_endproc
-    .size rustc_jvm_lazy_trampoline_common, .-rustc_jvm_lazy_trampoline_common
+    .size rustc_lazy_jit_lazy_trampoline_common, .-rustc_lazy_jit_lazy_trampoline_common
 
     .section .note.GNU-stack,"",@progbits

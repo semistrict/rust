@@ -2460,7 +2460,7 @@ unsafe extern "C" {
 
     pub(crate) fn LLVMRustPrintTargetCPUs(TM: &TargetMachine, OutStr: &RustString);
     pub(crate) fn LLVMRustPrepareJitOsr<'ll>(M: Module<'ll>, call_threshold: u32, osr_threshold: u32);
-    pub(crate) fn LLVMRustPrepareJitOsrJvm<'ll>(
+    pub(crate) fn LLVMRustPrepareLazyJitOsr<'ll>(
         M: Module<'ll>,
         call_threshold: u32,
         osr_threshold: u32,

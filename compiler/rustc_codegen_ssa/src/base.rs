@@ -498,7 +498,7 @@ pub fn maybe_create_entry_wrapper<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     cx: &'a Bx::CodegenCx,
     cgu: &CodegenUnit<'tcx>,
 ) -> Option<Bx::Function> {
-    if cx.sess().opts.fast_jvm() {
+    if cx.sess().opts.fast_lazy_jit() {
         return None;
     }
     let (main_def_id, entry_type) = cx.tcx().entry_fn(())?;

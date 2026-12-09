@@ -76,8 +76,8 @@ impl TpdeWrapper {
     ) -> &'static Self {
         TPDE_INSTANCE.get_or_init(|| {
             Self::call_dynamic(sysroot, &config::LlvmTpde::Try).unwrap_or_else(|e| {
-                if std::env::var("RUSTC_FAST_JVM_STATS").as_deref() == Ok("1") {
-                    eprintln!("[rustc-jvm] tpde load failed: {e:?}");
+                if std::env::var("RUSTC_FAST_LAZY_JIT_STATS").as_deref() == Ok("1") {
+                    eprintln!("[rustc-jit] tpde load failed: {e:?}");
                 }
                 Self {
                     options: LLVMRustTpdeOptions { mode: LLVMRustTpdeMode::None, plugin: None },

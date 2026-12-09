@@ -586,7 +586,7 @@ extern "C" void LLVMRustPrepareJitOsr(LLVMModuleRef ModRef,
     prepareJitOsrImpl(ModRef, CallThreshold, OsrThreshold, /*CompressBitcode=*/true);
 }
 
-extern "C" void LLVMRustPrepareJitOsrJvm(LLVMModuleRef ModRef,
+extern "C" void LLVMRustPrepareLazyJitOsr(LLVMModuleRef ModRef,
                                          uint32_t CallThreshold,
                                          uint32_t OsrThreshold) {
     prepareJitOsrImpl(ModRef, CallThreshold, OsrThreshold, /*CompressBitcode=*/false);

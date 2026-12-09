@@ -3125,11 +3125,11 @@ fn linker_with_args(
         }
     }
 
-    if sess.opts.fast_jvm()
+    if sess.opts.fast_lazy_jit()
         && sess.target.binary_format == BinaryFormat::Elf
         && crate_type == CrateType::Executable
     {
-        let launcher_obj = sess.target_tlib_path.dir.join("rustc_fast_jvm_launcher.o");
+        let launcher_obj = sess.target_tlib_path.dir.join("rustc_fast_lazy_jit_launcher.o");
         if launcher_obj.exists() {
             cmd.add_object(&launcher_obj);
             cmd.link_arg("--export-dynamic");
@@ -3137,7 +3137,7 @@ fn linker_with_args(
             cmd.link_arg("--allow-multiple-definition");
             cmd.link_dylib_by_name("dl", false, true);
             cmd.link_dylib_by_name("pthread", false, true);
-            write_jvm_manifest(sess, out_filename);
+            write_lazy_jit_manifest(sess, out_filename);
         }
     }
 
@@ -3538,8 +3538,9 @@ fn add_native_libs_from_crate(
                 if link_static {
                     let bundle = bundle.unwrap_or(true);
                     let whole_archive = whole_archive == Some(true)
-                        || (sess.opts.fast_jvm()
-                            && crate_info.crate_types.contains(&CrateType::Executable));
+                        || (sess.opts.fast_lazy_jit()
+                            && (crate_info.crate_types.contains(&CrateType::Executable)
+                                || crate_info.crate_types.contains(&CrateType::Dylib)));
                     if bundle && cnum != LOCAL_CRATE {
                         if let Some(filename) = bundled_filenames.get(i).copied().flatten() {
                             // If rlib contains native libs as archives, they are unpacked to tmpdir.
@@ -3553,18 +3554,35 @@ fn add_native_libs_from_crate(
             }
             NativeLibKind::Dylib { as_needed } => {
                 if link_dynamic {
-                    cmd.link_dylib_by_name(name, verbatim, as_needed.unwrap_or(true))
+                    let as_needed = if sess.opts.fast_lazy_jit()
+                        && (crate_info.crate_types.contains(&CrateType::Executable)
+                            || crate_info.crate_types.contains(&CrateType::Dylib))
+                    {
+                        false
+                    } else {
+                        as_needed.unwrap_or(true)
+                    };
+                    cmd.link_dylib_by_name(name, verbatim, as_needed)
                 }
             }
             NativeLibKind::Unspecified => {
                 // If we are generating a static binary, prefer static library when the
                 // link kind is unspecified.
+                let fast_lazy_jit_exe = sess.opts.fast_lazy_jit()
+                    && (crate_info.crate_types.contains(&CrateType::Executable)
+                        || crate_info.crate_types.contains(&CrateType::Dylib));
                 if !link_output_kind.can_link_dylib() && !sess.target.crt_static_allows_dylibs {
                     if link_static {
-                        cmd.link_staticlib_by_name(name, verbatim, false);
+                        cmd.link_staticlib_by_name(name, verbatim, fast_lazy_jit_exe);
                     }
                 } else if link_dynamic {
-                    cmd.link_dylib_by_name(name, verbatim, true);
+                    if fast_lazy_jit_exe {
+                        cmd.link_arg("--whole-archive");
+                        cmd.link_dylib_by_name(name, verbatim, false);
+                        cmd.link_arg("--no-whole-archive");
+                    } else {
+                        cmd.link_dylib_by_name(name, verbatim, true);
+                    }
                 }
             }
             NativeLibKind::Framework { as_needed } => {
@@ -3824,7 +3842,7 @@ fn add_static_crate(
     let src = &crate_info.used_crate_source[&cnum];
     let cratepath = src.rlib.as_ref().unwrap();
 
-    let whole = sess.opts.fast_jvm()
+    let whole = sess.opts.fast_lazy_jit()
         && crate_info.crate_types.contains(&CrateType::Executable)
         && crate_info.compiler_builtins != Some(cnum);
     let mut link_upstream =
@@ -3890,7 +3908,7 @@ fn add_static_crate(
 
 // Same thing as above, but for dynamic crates instead of static crates.
 fn add_dynamic_crate(cmd: &mut dyn Linker, sess: &Session, cratepath: &Path) {
-    cmd.link_dylib_by_path(&rehome_lib_path(sess, cratepath), true);
+    cmd.link_dylib_by_path(&rehome_lib_path(sess, cratepath), !sess.opts.fast_lazy_jit());
 }
 
 fn relevant_lib(sess: &Session, lib: &NativeLib) -> bool {
@@ -4335,7 +4353,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn write_jvm_manifest(sess: &Session, out_filename: &Path) {
+fn write_lazy_jit_manifest(sess: &Session, out_filename: &Path) {
     let abs_out = if out_filename.is_absolute() {
         out_filename.to_path_buf()
     } else {
@@ -4356,7 +4374,7 @@ fn write_jvm_manifest(sess: &Session, out_filename: &Path) {
             }
         }
     }
-    let rt_so = sess.target_tlib_path.dir.join("librustc_fast_jvm_rt.so");
+    let rt_so = sess.target_tlib_path.dir.join("librustc_fast_lazy_jit_rt.so");
     let cwd = std::env::current_dir().unwrap_or_default();
 
     let mut args: Vec<String> = Vec::new();

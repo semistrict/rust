@@ -1117,12 +1117,12 @@ fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
         return true;
     }
 
-    let fast_jvm_exe = tcx.sess.opts.fast_jvm()
+    let fast_lazy_jit_exe = tcx.sess.opts.fast_lazy_jit()
         && tcx.crate_types().contains(&rustc_structures::CrateType::Executable)
         && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
         && is_non_sysroot_crate(tcx, def_id.krate);
 
-    if !fast_jvm_exe
+    if !fast_lazy_jit_exe
         && (tcx.is_reachable_non_generic(def_id)
             || instance.upstream_monomorphization(tcx).is_some())
     {
@@ -1131,10 +1131,10 @@ fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     }
 
     if let DefKind::Static { .. } = tcx.def_kind(def_id) {
-        // In fast_jvm executables, upstream user .rlib crates skip AOT static emission,
+        // In fast_lazy_jit executables, upstream user .rlib crates skip AOT static emission,
         // so any upstream static reachable from an AOT root (e.g. a custom #[global_allocator])
         // is materialized locally into the single executable.
-        if fast_jvm_exe {
+        if fast_lazy_jit_exe {
             return true;
         }
         // We cannot monomorphize statics from upstream crates.
@@ -1687,12 +1687,12 @@ impl<'v> RootCollector<'_, 'v> {
             }
             DefKind::Static { .. } => {
                 let def_id = id.owner_id.to_def_id();
-                if self.tcx.sess.opts.fast_jvm()
+                if self.tcx.sess.opts.fast_lazy_jit()
                     && !self
                         .tcx
                         .crate_types()
                         .contains(&rustc_structures::CrateType::ProcMacro)
-                    && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+                    && std::env::var_os("RUSTC_FAST_LAZY_JIT_COLLECT_ALL").is_none()
                 {
                     let attrs = self.tcx.codegen_fn_attrs(def_id);
                     if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
@@ -1748,9 +1748,9 @@ impl<'v> RootCollector<'_, 'v> {
     }
 
     fn process_nested_body(&mut self, def_id: LocalDefId) {
-        if self.tcx.sess.opts.fast_jvm()
+        if self.tcx.sess.opts.fast_lazy_jit()
             && !self.tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
-            && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+            && std::env::var_os("RUSTC_FAST_LAZY_JIT_COLLECT_ALL").is_none()
         {
             return;
         }
@@ -1826,12 +1826,12 @@ impl<'v> RootCollector<'_, 'v> {
                     && !self.tcx.is_intrinsic_that_must_be_overridden(def_id)
                 }
                 MonoItemCollectionStrategy::Lazy => {
-                    if self.tcx.sess.opts.fast_jvm()
+                    if self.tcx.sess.opts.fast_lazy_jit()
                         && !self
                             .tcx
                             .crate_types()
                             .contains(&rustc_structures::CrateType::ProcMacro)
-                        && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+                        && std::env::var_os("RUSTC_FAST_LAZY_JIT_COLLECT_ALL").is_none()
                     {
                         let attrs = self.tcx.codegen_fn_attrs(def_id);
                         return attrs.symbol_name.is_some()
@@ -1873,9 +1873,9 @@ impl<'v> RootCollector<'_, 'v> {
     /// the return type of `main`. This is not needed when
     /// the user writes their own `start` manually.
     fn push_extra_entry_roots(&mut self) {
-        if self.tcx.sess.opts.fast_jvm()
+        if self.tcx.sess.opts.fast_lazy_jit()
             && !self.tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
-            && std::env::var_os("RUSTC_FAST_JVM_COLLECT_ALL").is_none()
+            && std::env::var_os("RUSTC_FAST_LAZY_JIT_COLLECT_ALL").is_none()
         {
             return;
         }

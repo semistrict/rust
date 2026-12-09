@@ -267,7 +267,7 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
         }
         // PIE is potentially more effective than PIC, but can only be used in executables.
         // If all our outputs are executables, then we can relax PIC to PIE.
-        if !crate::jvm_jit::is_jvm_jit_active()
+        if !crate::lazy_jit::is_lazy_jit_active()
             && (reloc_model == RelocModel::Pie
                 || tcx.crate_types().iter().all(|ty| *ty == CrateType::Executable))
         {
@@ -681,7 +681,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
         // start) and then strongly recommending static linkage on Windows!
         let use_dll_storage_attrs = tcx.sess.target.is_like_windows;
 
-        let tls_model = if crate::jvm_jit::is_jvm_jit_active() {
+        let tls_model = if crate::lazy_jit::is_lazy_jit_active() {
             llvm::ThreadLocalMode::GeneralDynamic
         } else {
             to_llvm_tls_model(tcx.sess.tls_model())

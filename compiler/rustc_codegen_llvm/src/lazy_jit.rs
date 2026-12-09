@@ -1,4 +1,4 @@
-//! Runtime deferred-monomorphization + TPDE Tier-0 JIT engine ("Revenge of the JVM").
+//! Runtime deferred-monomorphization + TPDE Tier-0 JIT engine.
 //!
 //! Each Rust function/monomorphization starts as an uncompiled lazy trampoline stub.
 //! On first execution, the stub invokes `resolve_stub_cb`, which lowers ONLY that
@@ -41,7 +41,7 @@ type ResolveStubCb = unsafe extern "C" fn(*mut c_void, u32, *const c_char, usize
 type ResolveStaticCb = unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_void;
 
 #[repr(C)]
-struct RustcJvmRt {
+struct RustcLazyJitRt {
     _opaque: [u8; 0],
 }
 
@@ -51,28 +51,28 @@ type RtCreateFn = unsafe extern "C" fn(
     ResolveStaticCb,
     HostDlsymCb,
     *mut c_void,
-) -> *mut RustcJvmRt;
-type RtDestroyFn = unsafe extern "C" fn(*mut RustcJvmRt);
+) -> *mut RustcLazyJitRt;
+type RtDestroyFn = unsafe extern "C" fn(*mut RustcLazyJitRt);
 type RtAddObjectFn =
-    unsafe extern "C" fn(*mut RustcJvmRt, *const u8, usize, *const c_char) -> c_int;
-type RtLookupFn = unsafe extern "C" fn(*mut RustcJvmRt, *const c_char) -> *mut c_void;
-type RtIsDefinedFn = unsafe extern "C" fn(*mut RustcJvmRt, *const c_char) -> c_int;
+    unsafe extern "C" fn(*mut RustcLazyJitRt, *const u8, usize, *const c_char) -> c_int;
+type RtLookupFn = unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char) -> *mut c_void;
+type RtIsDefinedFn = unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char) -> c_int;
 type RtGetOrCreateStubFn =
-    unsafe extern "C" fn(*mut RustcJvmRt, *const c_char, usize, *mut u32) -> *mut c_void;
+    unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char, usize, *mut u32) -> *mut c_void;
 type RtPatchStubByNameFn =
-    unsafe extern "C" fn(*mut RustcJvmRt, *const c_char, usize, *mut c_void);
+    unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char, usize, *mut c_void);
 type RtSetEntryMetaFn =
-    unsafe extern "C" fn(*mut RustcJvmRt, *const c_char, *const c_char, u8);
-type RtSetCachePathFn = unsafe extern "C" fn(*mut RustcJvmRt, *const c_char);
-type RtSaveCacheFn = unsafe extern "C" fn(*mut RustcJvmRt, *const c_char) -> c_int;
+    unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char, *const c_char, u8);
+type RtSetCachePathFn = unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char);
+type RtSaveCacheFn = unsafe extern "C" fn(*mut RustcLazyJitRt, *const c_char) -> c_int;
 type RtAttachCallbacksFn = unsafe extern "C" fn(
-    *mut RustcJvmRt,
+    *mut RustcLazyJitRt,
     ResolveStubCb,
     IsLazySymCb,
     ResolveStaticCb,
     *mut c_void,
 );
-type RtPrintStatsFn = unsafe extern "C" fn(*mut RustcJvmRt);
+type RtPrintStatsFn = unsafe extern "C" fn(*mut RustcLazyJitRt);
 
 struct RtApi {
     _lib: libloading::Library,
@@ -94,25 +94,25 @@ impl RtApi {
     fn load(path: &Path) -> Self {
         unsafe {
             let lib = libloading::Library::new(path).unwrap_or_else(|e| {
-                panic!("[rustc-jvm] failed to load {}: {e}", path.display());
+                panic!("[rustc-jit] failed to load {}: {e}", path.display());
             });
-            let create = *lib.get::<RtCreateFn>(b"rustc_jvm_rt_create\0").unwrap();
-            let destroy = *lib.get::<RtDestroyFn>(b"rustc_jvm_rt_destroy\0").unwrap();
-            let add_object = *lib.get::<RtAddObjectFn>(b"rustc_jvm_rt_add_object\0").unwrap();
-            let lookup = *lib.get::<RtLookupFn>(b"rustc_jvm_rt_lookup\0").unwrap();
-            let is_defined = *lib.get::<RtIsDefinedFn>(b"rustc_jvm_rt_is_defined\0").unwrap();
+            let create = *lib.get::<RtCreateFn>(b"rustc_lazy_jit_rt_create\0").unwrap();
+            let destroy = *lib.get::<RtDestroyFn>(b"rustc_lazy_jit_rt_destroy\0").unwrap();
+            let add_object = *lib.get::<RtAddObjectFn>(b"rustc_lazy_jit_rt_add_object\0").unwrap();
+            let lookup = *lib.get::<RtLookupFn>(b"rustc_lazy_jit_rt_lookup\0").unwrap();
+            let is_defined = *lib.get::<RtIsDefinedFn>(b"rustc_lazy_jit_rt_is_defined\0").unwrap();
             let get_or_create_stub =
-                *lib.get::<RtGetOrCreateStubFn>(b"rustc_jvm_rt_get_or_create_stub\0").unwrap();
+                *lib.get::<RtGetOrCreateStubFn>(b"rustc_lazy_jit_rt_get_or_create_stub\0").unwrap();
             let patch_stub_by_name =
-                *lib.get::<RtPatchStubByNameFn>(b"rustc_jvm_rt_patch_stub_by_name\0").unwrap();
+                *lib.get::<RtPatchStubByNameFn>(b"rustc_lazy_jit_rt_patch_stub_by_name\0").unwrap();
             let set_entry_meta =
-                *lib.get::<RtSetEntryMetaFn>(b"rustc_jvm_rt_set_entry_meta\0").unwrap();
+                *lib.get::<RtSetEntryMetaFn>(b"rustc_lazy_jit_rt_set_entry_meta\0").unwrap();
             let set_cache_path =
-                *lib.get::<RtSetCachePathFn>(b"rustc_jvm_rt_set_cache_path\0").unwrap();
-            let save_cache = *lib.get::<RtSaveCacheFn>(b"rustc_jvm_rt_save_cache\0").unwrap();
+                *lib.get::<RtSetCachePathFn>(b"rustc_lazy_jit_rt_set_cache_path\0").unwrap();
+            let save_cache = *lib.get::<RtSaveCacheFn>(b"rustc_lazy_jit_rt_save_cache\0").unwrap();
             let attach_callbacks =
-                *lib.get::<RtAttachCallbacksFn>(b"rustc_jvm_rt_attach_callbacks\0").unwrap();
-            let print_stats = *lib.get::<RtPrintStatsFn>(b"rustc_jvm_rt_print_stats\0").unwrap();
+                *lib.get::<RtAttachCallbacksFn>(b"rustc_lazy_jit_rt_attach_callbacks\0").unwrap();
+            let print_stats = *lib.get::<RtPrintStatsFn>(b"rustc_lazy_jit_rt_print_stats\0").unwrap();
             Self {
                 _lib: lib,
                 create,
@@ -139,7 +139,7 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn is_jvm_jit_active() -> bool {
+pub(crate) fn is_lazy_jit_active() -> bool {
     ACTIVE_SESSION.with(|c| !c.get().is_null())
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn record_lazy_fn_instance<'tcx>(sym: &str, instance: Instance<'tcx>)
             return;
         }
         unsafe {
-            let sess = &*(p as *const JvmJitSession<'tcx>);
+            let sess = &*(p as *const LazyJitSession<'tcx>);
             let mut reg = sess.registry.lock().unwrap();
             if !reg.fns.contains_key(sym) {
                 reg.fns.insert(sym.to_owned(), instance);
@@ -169,7 +169,7 @@ pub(crate) fn record_lazy_static(sym: &str, def_id: DefId) {
             return;
         }
         unsafe {
-            let sess = &*(p as *const JvmJitSession<'_>);
+            let sess = &*(p as *const LazyJitSession<'_>);
             let mut reg = sess.registry.lock().unwrap();
             if !reg.statics.contains_key(sym) {
                 reg.statics.insert(sym.to_owned(), def_id);
@@ -267,10 +267,10 @@ impl CompileQueue {
     }
 }
 
-struct JvmJitSession<'tcx> {
+struct LazyJitSession<'tcx> {
     tcx: TyCtxt<'tcx>,
     api: RtApi,
-    rt: *mut RustcJvmRt,
+    rt: *mut RustcLazyJitRt,
     tm: OwnedTargetMachine,
     llcx_raw: ptr::NonNull<llvm::ContextRaw>,
     tpde: &'static TpdeWrapper,
@@ -289,7 +289,7 @@ struct JvmJitSession<'tcx> {
     osr_loop_thresh: u32,
 }
 
-impl Drop for JvmJitSession<'_> {
+impl Drop for LazyJitSession<'_> {
     fn drop(&mut self) {
         unsafe {
             llvm::LLVMContextDispose(self.llcx_raw);
@@ -297,10 +297,10 @@ impl Drop for JvmJitSession<'_> {
     }
 }
 
-unsafe impl Sync for JvmJitSession<'_> {}
-unsafe impl Send for JvmJitSession<'_> {}
+unsafe impl Sync for LazyJitSession<'_> {}
+unsafe impl Send for LazyJitSession<'_> {}
 
-impl<'tcx> JvmJitSession<'tcx> {
+impl<'tcx> LazyJitSession<'tcx> {
     fn lookup_host_sym(&self, sym: &str) -> Option<*mut c_void> {
         {
             let reg = self.registry.lock().unwrap();
@@ -364,7 +364,7 @@ impl<'tcx> JvmJitSession<'tcx> {
         }
 
         let mod_id = self.next_mod_id.fetch_add(1, Ordering::Relaxed);
-        let mod_name_str = format!("jvm_m{mod_id}");
+        let mod_name_str = format!("lazy_jit_m{mod_id}");
         let mod_name_sym = Symbol::intern(&mod_name_str);
 
         let mut cgu = CodegenUnit::new(mod_name_sym);
@@ -567,7 +567,7 @@ impl<'tcx> JvmJitSession<'tcx> {
 
                     if self.osr_enabled {
                         unsafe {
-                            llvm::LLVMRustPrepareJitOsrJvm(
+                            llvm::LLVMRustPrepareLazyJitOsr(
                                 module_refs.llmod,
                                 self.osr_call_thresh,
                                 self.osr_loop_thresh,
@@ -602,7 +602,7 @@ impl<'tcx> JvmJitSession<'tcx> {
         self.total_fns_compiled.fetch_add(1 + emitted_fns.len() as u64, Ordering::Relaxed);
         let t_orc0 = std::time::Instant::now();
         if res != llvm::LLVMRustResult::Success || buf_ptr.is_null() || buf_len == 0 {
-            eprintln!("[rustc-jvm] failed to compile {sym} to object buffer");
+            eprintln!("[rustc-jit] failed to compile {sym} to object buffer");
             if !buf_ptr.is_null() {
                 unsafe { llvm::LLVMRustFreeBuffer(buf_ptr) };
             }
@@ -669,7 +669,7 @@ impl<'tcx> JvmJitSession<'tcx> {
             if let Some(p) = self.lookup_host_sym(sym) {
                 return p;
             }
-            eprintln!("[rustc-jvm] FATAL: no Instance registered for symbol {sym}");
+            eprintln!("[rustc-jit] FATAL: no Instance registered for symbol {sym}");
             return ptr::null_mut();
         };
         self.compile_single_mono_item(sym, MonoItem::Fn(instance)).unwrap_or(ptr::null_mut())
@@ -702,7 +702,7 @@ unsafe extern "C" fn is_lazy_sym_trampoline(
     let Ok(sym) = std::str::from_utf8(slice) else {
         return 0;
     };
-    let sess = unsafe { &*(ctx as *const JvmJitSession<'_>) };
+    let sess = unsafe { &*(ctx as *const LazyJitSession<'_>) };
     let reg = sess.registry.lock().unwrap();
     if reg.fns.contains_key(sym) {
         1
@@ -726,7 +726,7 @@ unsafe extern "C" fn resolve_stub_trampoline(
     if ctx.is_null() {
         return ptr::null_mut();
     }
-    let sess = unsafe { &*(ctx as *const JvmJitSession<'_>) };
+    let sess = unsafe { &*(ctx as *const LazyJitSession<'_>) };
     if name.is_null() {
         /* Shutdown sentinel from attached warm-cache runtime */
         sess.queue.shutdown(0);
@@ -758,7 +758,7 @@ unsafe extern "C" fn resolve_static_trampoline(
     let Ok(sym) = std::str::from_utf8(slice) else {
         return ptr::null_mut();
     };
-    let sess = unsafe { &*(ctx as *const JvmJitSession<'_>) };
+    let sess = unsafe { &*(ctx as *const LazyJitSession<'_>) };
     if let Some(&addr) = sess.registry.lock().unwrap().compiled.get(sym) {
         return addr as *mut c_void;
     }
@@ -768,17 +768,17 @@ unsafe extern "C" fn resolve_static_trampoline(
     sess.queue.call(CompileReqKind::Static(sym.to_owned()))
 }
 
-/// Entry point invoked inside `rustc_driver_impl::rustc_fast_jvm_run_main` once `TyCtxt` is ready.
-pub(crate) fn run_jvm_main<'tcx>(
+/// Entry point invoked inside `rustc_driver_impl::rustc_fast_lazy_jit_run_main` once `TyCtxt` is ready.
+pub(crate) fn run_lazy_jit_main<'tcx>(
     tcx: TyCtxt<'tcx>,
     rt_so_path: &Path,
     argc: c_int,
     argv: *const *const c_char,
     host_dlsym: HostDlsymCb,
 ) -> c_int {
-    rustc_session::config::JVM_RUNTIME_ACTIVE.store(true, Ordering::Relaxed);
+    rustc_session::config::LAZY_JIT_RUNTIME_ACTIVE.store(true, Ordering::Relaxed);
     let Some((main_def_id, entry_type)) = tcx.entry_fn(()) else {
-        eprintln!("[rustc-jvm] crate has no entry_fn");
+        eprintln!("[rustc-jit] crate has no entry_fn");
         return 101;
     };
 
@@ -791,7 +791,7 @@ pub(crate) fn run_jvm_main<'tcx>(
     );
 
     let llcx_raw = create_context_and_set_fewer_names(tcx.sess.fewer_names());
-    let stats_enabled = std::env::var("RUSTC_FAST_JVM_STATS").as_deref() == Ok("1");
+    let stats_enabled = std::env::var("RUSTC_FAST_LAZY_JIT_STATS").as_deref() == Ok("1");
     let osr_enabled = std::env::var("RUSTC_FAST_JIT_RUNTIME_DISABLE").as_deref() != Ok("1");
     let osr_call_thresh = std::env::var("RUSTC_FAST_JIT_CALL_THRESH")
         .ok()
@@ -802,7 +802,7 @@ pub(crate) fn run_jvm_main<'tcx>(
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(3000);
 
-    let mut session = Box::new(JvmJitSession {
+    let mut session = Box::new(LazyJitSession {
         tcx,
         api,
         rt: ptr::null_mut(),
@@ -832,7 +832,7 @@ pub(crate) fn run_jvm_main<'tcx>(
         osr_loop_thresh,
     });
 
-    let ctx_ptr = &*session as *const JvmJitSession<'tcx> as *mut c_void;
+    let ctx_ptr = &*session as *const LazyJitSession<'tcx> as *mut c_void;
     let rt = unsafe {
         (session.api.create)(
             resolve_stub_trampoline,
@@ -843,7 +843,7 @@ pub(crate) fn run_jvm_main<'tcx>(
         )
     };
     if rt.is_null() {
-        eprintln!("[rustc-jvm] rustc_jvm_rt_create failed");
+        eprintln!("[rustc-jit] rustc_lazy_jit_rt_create failed");
         return 101;
     }
     session.rt = rt;
@@ -885,8 +885,8 @@ pub(crate) fn run_jvm_main<'tcx>(
             (session.api.set_entry_meta)(session.rt, c_start.as_ptr(), c_main.as_ptr(), sigpipe);
         }
     }
-    if std::env::var("RUSTC_FAST_JVM_NO_CACHE").as_deref() != Ok("1") {
-        let cache_path = std::env::var("RUSTC_FAST_JVM_CACHE").ok().filter(|s| !s.is_empty()).or_else(
+    if std::env::var("RUSTC_FAST_LAZY_JIT_NO_CACHE").as_deref() != Ok("1") {
+        let cache_path = std::env::var("RUSTC_FAST_LAZY_JIT_CACHE").ok().filter(|s| !s.is_empty()).or_else(
             || {
                 std::fs::read_link("/proc/self/exe")
                     .ok()
@@ -904,7 +904,7 @@ pub(crate) fn run_jvm_main<'tcx>(
 
     let start_ptr = session.compile_single_mono_item(&start_sym, MonoItem::Fn(start_instance));
     let Some(start_ptr) = start_ptr else {
-        eprintln!("[rustc-jvm] failed to compile lang_start: {start_sym}");
+        eprintln!("[rustc-jit] failed to compile lang_start: {start_sym}");
         unsafe { (session.api.destroy)(session.rt) };
         return 101;
     };
@@ -915,7 +915,7 @@ pub(crate) fn run_jvm_main<'tcx>(
     let start_addr = start_ptr as usize;
     let main_stub_addr = main_stub_ptr as usize;
     let argv_addr = argv as usize;
-    let sess_addr = &*session as *const JvmJitSession<'tcx> as usize;
+    let sess_addr = &*session as *const LazyJitSession<'tcx> as usize;
 
     let user_thread = std::thread::Builder::new()
         .name("main".to_owned())
@@ -933,13 +933,13 @@ pub(crate) fn run_jvm_main<'tcx>(
                 )
             }
         })
-        .expect("[rustc-jvm] failed to spawn user main thread");
+        .expect("[rustc-jit] failed to spawn user main thread");
 
     // Join user_thread from a waiter thread so the compiler actor thread keeps serving
     // lazy stubs triggered by user_thread's __cxa_thread_atexit thread_local! destructors!
     let waiter_thread = std::thread::spawn(move || {
         let rc = user_thread.join().unwrap_or(101);
-        let sess = unsafe { &*(sess_addr as *const JvmJitSession<'_>) };
+        let sess = unsafe { &*(sess_addr as *const LazyJitSession<'_>) };
         sess.queue.shutdown(rc);
     });
 
@@ -970,7 +970,7 @@ pub(crate) fn run_jvm_main<'tcx>(
 
     if session.stats_enabled {
         eprintln!(
-            "[rustc-jvm] phases: tpde={} fns_compiled={} mir_lower={:.2}ms codegen={:.2}ms orc_link={:.2}ms",
+            "[rustc-jit] phases: tpde={} fns_compiled={} mir_lower={:.2}ms codegen={:.2}ms orc_link={:.2}ms",
             session.tpde.is_enabled(),
             session.total_fns_compiled.load(Ordering::Relaxed),
             session.mir_lower_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -980,7 +980,7 @@ pub(crate) fn run_jvm_main<'tcx>(
         let mut slow = session.registry.lock().unwrap().slowest_mir.clone();
         slow.sort_by(|a, b| b.0.cmp(&a.0));
         for (us, name) in slow.into_iter().take(8) {
-            eprintln!("[rustc-jvm] slow_mir: {:7.2}ms  {name}", us as f64 / 1000.0);
+            eprintln!("[rustc-jit] slow_mir: {:7.2}ms  {name}", us as f64 / 1000.0);
         }
     }
 
@@ -988,15 +988,15 @@ pub(crate) fn run_jvm_main<'tcx>(
     exit_code as c_int
 }
 
-/// Attaches a compiler actor to an already-running warm-cache `RustcJvmRt` when a new
+/// Attaches a compiler actor to an already-running warm-cache `RustcLazyJitRt` when a new
 /// uncached code path hits a W^X lazy stub.
-pub(crate) fn attach_jvm_compiler<'tcx>(
+pub(crate) fn attach_lazy_jit_compiler<'tcx>(
     tcx: TyCtxt<'tcx>,
     rt_so_path: &Path,
     rt_ptr: *mut c_void,
     host_dlsym: HostDlsymCb,
 ) -> c_int {
-    rustc_session::config::JVM_RUNTIME_ACTIVE.store(true, Ordering::Relaxed);
+    rustc_session::config::LAZY_JIT_RUNTIME_ACTIVE.store(true, Ordering::Relaxed);
     let api = RtApi::load(rt_so_path);
     let tpde = TpdeWrapper::get_or_init_soft(&tcx.sess.opts.sysroot);
     let tm_factory = target_machine_factory(tcx.sess, config::OptLevel::No);
@@ -1005,7 +1005,7 @@ pub(crate) fn attach_jvm_compiler<'tcx>(
         TargetMachineFactoryConfig { split_dwarf_file: None, output_obj_file: None },
     );
     let llcx_raw = create_context_and_set_fewer_names(tcx.sess.fewer_names());
-    let stats_enabled = std::env::var("RUSTC_FAST_JVM_STATS").as_deref() == Ok("1");
+    let stats_enabled = std::env::var("RUSTC_FAST_LAZY_JIT_STATS").as_deref() == Ok("1");
     let osr_enabled = std::env::var("RUSTC_FAST_JIT_RUNTIME_DISABLE").as_deref() != Ok("1");
     let osr_call_thresh = std::env::var("RUSTC_FAST_JIT_CALL_THRESH")
         .ok()
@@ -1016,10 +1016,10 @@ pub(crate) fn attach_jvm_compiler<'tcx>(
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(3000);
 
-    let session = Box::new(JvmJitSession {
+    let session = Box::new(LazyJitSession {
         tcx,
         api,
-        rt: rt_ptr as *mut RustcJvmRt,
+        rt: rt_ptr as *mut RustcLazyJitRt,
         tm,
         llcx_raw,
         tpde,
@@ -1047,9 +1047,9 @@ pub(crate) fn attach_jvm_compiler<'tcx>(
     });
 
     // Populate complete symbol -> MonoItem map so ANY uncached stub in the program resolves!
-    unsafe { std::env::set_var("RUSTC_FAST_JVM_COLLECT_ALL", "1") };
+    unsafe { std::env::set_var("RUSTC_FAST_LAZY_JIT_COLLECT_ALL", "1") };
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
-    unsafe { std::env::remove_var("RUSTC_FAST_JVM_COLLECT_ALL") };
+    unsafe { std::env::remove_var("RUSTC_FAST_LAZY_JIT_COLLECT_ALL") };
     {
         let mut reg = session.registry.lock().unwrap();
         for cgu in cgus {
@@ -1070,7 +1070,7 @@ pub(crate) fn attach_jvm_compiler<'tcx>(
         }
     }
 
-    let ctx_ptr = &*session as *const JvmJitSession<'tcx> as *mut c_void;
+    let ctx_ptr = &*session as *const LazyJitSession<'tcx> as *mut c_void;
     unsafe {
         (session.api.attach_callbacks)(
             session.rt,

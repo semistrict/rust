@@ -1216,9 +1216,9 @@ fn should_encode_mir(
     reachable_set: Option<&LocalDefIdSet>,
     def_id: LocalDefId,
 ) -> (bool, bool) {
-    let fast_jvm = tcx.sess.opts.fast_jvm()
+    let fast_lazy_jit = tcx.sess.opts.fast_lazy_jit()
         && !tcx.crate_types().contains(&CrateType::ProcMacro);
-    if !fast_jvm {
+    if !fast_lazy_jit {
         assert_eq!(reachable_set.is_some(), tcx.sess.opts.output_types.should_codegen());
     }
 
@@ -1244,7 +1244,7 @@ fn should_encode_mir(
             if tcx.is_intrinsic_that_must_be_overridden(def_id) {
                 return (false, false);
             }
-            let opt = fast_jvm
+            let opt = fast_lazy_jit
                 || tcx.sess.opts.unstable_opts.always_encode_mir
                 || (reachable_set.is_some_and(|reachable_set| reachable_set.contains(&def_id))
                     && (tcx.generics_of(def_id).requires_monomorphization(tcx)
@@ -2024,10 +2024,10 @@ impl<'tcx> EncodeContext<'tcx> {
         }
 
         let tcx = self.tcx;
-        // skip reachable_set calculation when not doing codegen (or in fast_jvm mode).
-        let fast_jvm = tcx.sess.opts.fast_jvm()
+        // skip reachable_set calculation when not doing codegen (or in fast_lazy_jit mode).
+        let fast_lazy_jit = tcx.sess.opts.fast_lazy_jit()
             && !tcx.crate_types().contains(&CrateType::ProcMacro);
-        let reachable_set = (!fast_jvm && tcx.sess.opts.output_types.should_codegen())
+        let reachable_set = (!fast_lazy_jit && tcx.sess.opts.output_types.should_codegen())
             .then(|| tcx.reachable_set(()));
 
         let keys_and_jobs: Vec<_> = tcx
@@ -2038,7 +2038,7 @@ impl<'tcx> EncodeContext<'tcx> {
                 if encode_const || encode_opt { Some((def_id, encode_const, encode_opt)) } else { None }
             })
             .collect();
-        if fast_jvm {
+        if fast_lazy_jit {
             // Compute MIR (and lazy typeck if lazy_sig skipped it) in parallel across worker
             // threads before serializing into .rmeta!
             rustc_data_structures::sync::par_for_each_in(
@@ -2588,9 +2588,9 @@ fn prefetch_mir(tcx: TyCtxt<'_>) {
         return;
     }
 
-    let fast_jvm = tcx.sess.opts.fast_jvm()
+    let fast_lazy_jit = tcx.sess.opts.fast_lazy_jit()
         && !tcx.crate_types().contains(&CrateType::ProcMacro);
-    let reachable_set = (!fast_jvm).then(|| tcx.reachable_set(()));
+    let reachable_set = (!fast_lazy_jit).then(|| tcx.reachable_set(()));
     par_for_each_in(tcx.mir_keys(()).as_slice(), |&def_id| {
         if tcx.is_trivial_const(def_id) {
             return;

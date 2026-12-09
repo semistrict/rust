@@ -391,7 +391,7 @@ impl CodegenBackend for LlvmCodegenBackend {
         crate::llvm_util::target_cpu(sess).to_string()
     }
 
-    fn run_jvm_main<'tcx>(
+    fn run_lazy_jit_main<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
         rt_so_path: &std::path::Path,
@@ -399,17 +399,17 @@ impl CodegenBackend for LlvmCodegenBackend {
         argv: *const *const std::ffi::c_char,
         host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
     ) -> std::ffi::c_int {
-        crate::jvm_jit::run_jvm_main(tcx, rt_so_path, argc, argv, host_dlsym)
+        crate::lazy_jit::run_lazy_jit_main(tcx, rt_so_path, argc, argv, host_dlsym)
     }
 
-    fn attach_jvm_compiler<'tcx>(
+    fn attach_lazy_jit_compiler<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
         rt_so_path: &std::path::Path,
         rt_ptr: *mut std::ffi::c_void,
         host_dlsym: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
     ) -> std::ffi::c_int {
-        crate::jvm_jit::attach_jvm_compiler(tcx, rt_so_path, rt_ptr, host_dlsym)
+        crate::lazy_jit::attach_lazy_jit_compiler(tcx, rt_so_path, rt_ptr, host_dlsym)
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {

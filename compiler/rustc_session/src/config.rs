@@ -1315,8 +1315,8 @@ impl Options {
     }
 
     #[inline]
-    pub fn fast_jvm(&self) -> bool {
-        self.fast_release() && fast_jvm_enabled_from_env()
+    pub fn fast_lazy_jit(&self) -> bool {
+        self.fast_release() && fast_lazy_jit_enabled_from_env()
     }
 
     #[inline]
@@ -1329,7 +1329,7 @@ impl Options {
     #[inline]
     pub fn fast_early_rmeta(&self) -> bool {
         self.fast_mode()
-            && !self.fast_jvm()
+            && !self.fast_lazy_jit()
             && self.output_types.contains_key(&OutputType::Metadata)
             && self.output_types.should_codegen()
             && !self.output_types.contains_key(&OutputType::Mir)
@@ -1339,7 +1339,7 @@ impl Options {
 
     #[inline]
     pub fn share_generics(&self) -> bool {
-        if self.fast_jvm() {
+        if self.fast_lazy_jit() {
             return false;
         }
         match self.unstable_opts.share_generics {
@@ -2573,14 +2573,14 @@ pub fn fast_lazy_sig_enabled_from_env() -> bool {
     }
 }
 
-pub static JVM_RUNTIME_ACTIVE: std::sync::atomic::AtomicBool =
+pub static LAZY_JIT_RUNTIME_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub fn fast_jvm_enabled_from_env() -> bool {
-    if JVM_RUNTIME_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+pub fn fast_lazy_jit_enabled_from_env() -> bool {
+    if LAZY_JIT_RUNTIME_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    match std::env::var("RUSTC_FAST_JVM") {
+    match std::env::var("RUSTC_FAST_LAZY_JIT") {
         Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
         Err(_) => false,
     }

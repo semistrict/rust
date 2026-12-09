@@ -58,7 +58,7 @@ struct WorkItem {
 
 struct EngineState {
     std::mutex JitMu;      /* protects LLJIT addIRModule/lookup */
-    std::mutex SymMu;      /* protects SymMap & DefFnMap during dynamic JVM registration */
+    std::mutex SymMu;      /* protects SymMap & DefFnMap during dynamic LAZY_JIT registration */
     std::mutex CacheMu;    /* protects UncompCache */
     std::mutex QueueMu;    /* protects WorkQueue, ActiveWorkers & Exiting */
     std::condition_variable QueueCV;
@@ -1172,7 +1172,7 @@ extern "C" void rustc_fast_jit_engine_init(const RustcJitModuleDesc *Start,
     g_engine = E;
 }
 
-extern "C" void rustc_fast_jit_set_jvm_hooks(RustcJitFallbackSymFn FallbackSym,
+extern "C" void rustc_fast_jit_set_lazy_jit_hooks(RustcJitFallbackSymFn FallbackSym,
                                              RustcJitOnFnCompiledFn OnFnCompiled,
                                              void *Ctx) {
     if (!g_engine || !g_engine->Initialized)

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "rustc_fast_jit_abi.h"
-#include "rustc_fast_jvm_abi.h"
+#include "rustc_fast_lazy_jit_abi.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -31,7 +31,7 @@ int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize) {
     return real_fn(attr, stacksize);
 }
 
-void *__rustc_jvm_host_dlsym(const char *name) {
+void *__rustc_lazy_jit_host_dlsym(const char *name) {
     if (!name) return NULL;
     return dlsym(RTLD_DEFAULT, name);
 }
@@ -71,7 +71,7 @@ static volatile int g_so_exiting = 0;
 static volatile int g_so_miss_inflight = 0;
 static unsigned long long g_so_lazy_misses = 0;
 static pthread_mutex_t g_so_miss_mu = PTHREAD_MUTEX_INITIALIZER;
-static RustcJvmResolveSoMissFn g_so_resolve_miss_fn = NULL;
+static RustcLazyJitResolveSoMissFn g_so_resolve_miss_fn = NULL;
 static char g_saved_rt_path[PATH_MAX] = {0};
 
 /* Intercept exit() so binaries calling std::process::exit() (e.g. comrak)
@@ -92,8 +92,8 @@ void exit(int status) {
         if (g_saved_rt_path[0]) {
             void *rt_h = dlopen(g_saved_rt_path, RTLD_LAZY | RTLD_NOLOAD);
             if (rt_h) {
-                RustcJvmShutdownActiveFn shut =
-                    (RustcJvmShutdownActiveFn)dlsym(rt_h, "rustc_jvm_rt_shutdown_active");
+                RustcLazyJitShutdownActiveFn shut =
+                    (RustcLazyJitShutdownActiveFn)dlsym(rt_h, "rustc_lazy_jit_rt_shutdown_active");
                 if (shut) {
                     shut();
                 }
@@ -106,23 +106,23 @@ void exit(int status) {
 
 static void preload_libllvm_global(const char *driver_path);
 
-void *__rustc_jvm_so_on_lazy_miss(uint64_t idx) {
+void *__rustc_lazy_jit_so_on_lazy_miss(uint64_t idx) {
     if (__atomic_load_n(&g_so_exiting, __ATOMIC_ACQUIRE)) {
         pthread_exit(NULL);
     }
     if (!g_so_lazy_got || !g_so_lazy_names || idx >= g_so_lazy_count) {
-        fprintf(stderr, "[rustc-jvm] FATAL: invalid .so lazy miss idx=%llu\n",
+        fprintf(stderr, "[rustc-jit] FATAL: invalid .so lazy miss idx=%llu\n",
                 (unsigned long long)idx);
         abort();
     }
     const char *sym_name = g_so_lazy_names[idx];
     if (!sym_name || !sym_name[0]) {
-        fprintf(stderr, "[rustc-jvm] FATAL: empty .so lazy miss name idx=%llu\n",
+        fprintf(stderr, "[rustc-jit] FATAL: empty .so lazy miss name idx=%llu\n",
                 (unsigned long long)idx);
         abort();
     }
-    if (getenv("RUSTC_FAST_JVM_STATS") && getenv("RUSTC_FAST_JVM_STATS")[0] == '1') {
-        fprintf(stderr, "[rustc-jvm] so-cache lazy miss: %s\n", sym_name);
+    if (getenv("RUSTC_FAST_LAZY_JIT_STATS") && getenv("RUSTC_FAST_LAZY_JIT_STATS")[0] == '1') {
+        fprintf(stderr, "[rustc-jit] so-cache lazy miss: %s\n", sym_name);
     }
     __atomic_fetch_add(&g_so_miss_inflight, 1, __ATOMIC_ACQ_REL);
 
@@ -132,27 +132,27 @@ void *__rustc_jvm_so_on_lazy_miss(uint64_t idx) {
         void *rt_h = g_so_rt_path ? dlopen(g_so_rt_path, RTLD_LAZY | RTLD_LOCAL) : NULL;
         if (rt_h) {
             g_so_resolve_miss_fn =
-                (RustcJvmResolveSoMissFn)dlsym(rt_h, "rustc_jvm_rt_resolve_so_miss");
+                (RustcLazyJitResolveSoMissFn)dlsym(rt_h, "rustc_lazy_jit_rt_resolve_so_miss");
         }
     }
-    RustcJvmResolveSoMissFn fn = g_so_resolve_miss_fn;
+    RustcLazyJitResolveSoMissFn fn = g_so_resolve_miss_fn;
     pthread_mutex_unlock(&g_so_miss_mu);
 
     if (!fn) {
         __atomic_fetch_sub(&g_so_miss_inflight, 1, __ATOMIC_ACQ_REL);
-        fprintf(stderr, "[rustc-jvm] FATAL: failed to load rustc_jvm_rt_resolve_so_miss for %s\n",
+        fprintf(stderr, "[rustc-jit] FATAL: failed to load rustc_lazy_jit_rt_resolve_so_miss for %s\n",
                 sym_name);
         abort();
     }
 
     void *addr = fn(g_so_manifest_path, g_so_driver_path, g_so_handle, sym_name,
-                    __rustc_jvm_host_dlsym);
+                    __rustc_lazy_jit_host_dlsym);
     __atomic_fetch_sub(&g_so_miss_inflight, 1, __ATOMIC_ACQ_REL);
     if (!addr) {
         if (__atomic_load_n(&g_so_exiting, __ATOMIC_ACQUIRE)) {
             pthread_exit(NULL);
         }
-        fprintf(stderr, "[rustc-jvm] FATAL: unresolved .so lazy symbol %s\n", sym_name);
+        fprintf(stderr, "[rustc-jit] FATAL: unresolved .so lazy symbol %s\n", sym_name);
         abort();
     }
     __atomic_store_n(&g_so_lazy_got[idx], addr, __ATOMIC_RELEASE);
@@ -163,9 +163,9 @@ void *__rustc_jvm_so_on_lazy_miss(uint64_t idx) {
 #if defined(__x86_64__)
 __asm__(
     ".text\n"
-    ".globl __rustc_jvm_so_lazy_trampoline\n"
-    ".type __rustc_jvm_so_lazy_trampoline, @function\n"
-    "__rustc_jvm_so_lazy_trampoline:\n"
+    ".globl __rustc_lazy_jit_so_lazy_trampoline\n"
+    ".type __rustc_lazy_jit_so_lazy_trampoline, @function\n"
+    "__rustc_lazy_jit_so_lazy_trampoline:\n"
     "  pushq %rdi\n"
     "  pushq %rsi\n"
     "  pushq %rdx\n"
@@ -185,7 +185,7 @@ __asm__(
     "  movdqu %xmm6, 96(%rsp)\n"
     "  movdqu %xmm7, 112(%rsp)\n"
     "  movq 208(%rsp), %rdi\n"
-    "  call __rustc_jvm_so_on_lazy_miss@PLT\n"
+    "  call __rustc_lazy_jit_so_on_lazy_miss@PLT\n"
     "  movq %rax, 208(%rsp)\n"
     "  movdqu 0(%rsp), %xmm0\n"
     "  movdqu 16(%rsp), %xmm1\n"
@@ -206,7 +206,7 @@ __asm__(
     "  popq %rsi\n"
     "  popq %rdi\n"
     "  ret\n"
-    ".size __rustc_jvm_so_lazy_trampoline, .-__rustc_jvm_so_lazy_trampoline\n"
+    ".size __rustc_lazy_jit_so_lazy_trampoline, .-__rustc_lazy_jit_so_lazy_trampoline\n"
 );
 #endif
 
@@ -325,7 +325,7 @@ static int try_run_native_so(const char *cache_path,
                              int argc,
                              char **argv,
                              int *out_rc) {
-    const char *no_so = getenv("RUSTC_FAST_JVM_NO_SO");
+    const char *no_so = getenv("RUSTC_FAST_LAZY_JIT_NO_SO");
     if (no_so && no_so[0] == '1') return 0;
 
     char base_path[PATH_MAX];
@@ -365,7 +365,7 @@ static int try_run_native_so(const char *cache_path,
         return 0;
     }
 
-    int stats = (getenv("RUSTC_FAST_JVM_STATS") && getenv("RUSTC_FAST_JVM_STATS")[0] == '1');
+    int stats = (getenv("RUSTC_FAST_LAZY_JIT_STATS") && getenv("RUSTC_FAST_LAZY_JIT_STATS")[0] == '1');
     double t0 = stats ? now_ms() : 0.0;
 
     /* Ensure libm (round, floor, sin, etc.) is globally available for <exe>.jit.so
@@ -375,27 +375,27 @@ static int try_run_native_so(const char *cache_path,
     void *so_h = dlopen(so_path, RTLD_LAZY | RTLD_LOCAL);
     if (!so_h) {
         if (stats) {
-            fprintf(stderr, "[rustc-jvm] so-cache dlopen(%s) failed: %s\n", so_path, dlerror());
+            fprintf(stderr, "[rustc-jit] so-cache dlopen(%s) failed: %s\n", so_path, dlerror());
         }
         return 0;
     }
 
-    uint64_t *exe_cnt_p = (uint64_t *)dlsym(so_h, "__rjvm_so_exe_count");
-    void **exe_got = (void **)dlsym(so_h, "__rjvm_so_exe_got");
-    const char **exe_names = (const char **)dlsym(so_h, "__rjvm_so_exe_names");
+    uint64_t *exe_cnt_p = (uint64_t *)dlsym(so_h, "__rljit_so_exe_count");
+    void **exe_got = (void **)dlsym(so_h, "__rljit_so_exe_got");
+    const char **exe_names = (const char **)dlsym(so_h, "__rljit_so_exe_names");
     if (exe_cnt_p && *exe_cnt_p > 0) {
         if (!resolve_so_exe_got(*exe_cnt_p, exe_got, exe_names)) {
             if (stats) {
-                fprintf(stderr, "[rustc-jvm] so-cache exe_got resolution failed\n");
+                fprintf(stderr, "[rustc-jit] so-cache exe_got resolution failed\n");
             }
             dlclose(so_h);
             return 0;
         }
     }
 
-    uint64_t *lazy_cnt_p = (uint64_t *)dlsym(so_h, "__rjvm_so_lazy_count");
-    void **lazy_got = (void **)dlsym(so_h, "__rjvm_so_lazy_got");
-    const char **lazy_names = (const char **)dlsym(so_h, "__rjvm_so_lazy_names");
+    uint64_t *lazy_cnt_p = (uint64_t *)dlsym(so_h, "__rljit_so_lazy_count");
+    void **lazy_got = (void **)dlsym(so_h, "__rljit_so_lazy_got");
+    const char **lazy_names = (const char **)dlsym(so_h, "__rljit_so_lazy_names");
 
     g_so_handle = so_h;
     g_so_manifest_path = manifest_path;
@@ -405,13 +405,13 @@ static int try_run_native_so(const char *cache_path,
     g_so_lazy_got = lazy_got;
     g_so_lazy_names = lazy_names;
 
-    void **start_ptr_p = (void **)dlsym(so_h, "__rjvm_so_start_ptr");
-    void **main_ptr_p = (void **)dlsym(so_h, "__rjvm_so_main_ptr");
+    void **start_ptr_p = (void **)dlsym(so_h, "__rljit_so_start_ptr");
+    void **main_ptr_p = (void **)dlsym(so_h, "__rljit_so_main_ptr");
     void *start_addr = (start_ptr_p && *start_ptr_p) ? *start_ptr_p : dlsym(so_h, start_sym);
     void *main_addr = (main_ptr_p && *main_ptr_p) ? *main_ptr_p : dlsym(so_h, main_sym);
     if (!start_addr || !main_addr) {
         if (stats) {
-            fprintf(stderr, "[rustc-jvm] so-cache missing start/main ptrs\n");
+            fprintf(stderr, "[rustc-jit] so-cache missing start/main ptrs\n");
         }
         dlclose(so_h);
         return 0;
@@ -429,7 +429,7 @@ static int try_run_native_so(const char *cache_path,
 
     if (stats) {
         fprintf(stderr,
-                "[rustc-jvm] so_cache_hit=true dlopen=%.2fms main_exec=%.2fms lazy_misses=%llu\n",
+                "[rustc-jit] so_cache_hit=true dlopen=%.2fms main_exec=%.2fms lazy_misses=%llu\n",
                 t1 - t0, t2 - t1,
                 __atomic_load_n(&g_so_lazy_misses, __ATOMIC_RELAXED));
     }
@@ -477,7 +477,7 @@ static char *extract_json_string(const char *json, const char *key) {
 }
 
 static int get_cache_path(char *out, size_t cap) {
-    const char *env_p = getenv("RUSTC_FAST_JVM_CACHE");
+    const char *env_p = getenv("RUSTC_FAST_LAZY_JIT_CACHE");
     if (env_p && env_p[0]) {
         snprintf(out, cap, "%s", env_p);
         return 1;
@@ -506,13 +506,13 @@ static void preload_libllvm_global(const char *driver_path) {
     }
 }
 
-int __rustc_jvm_entry(int argc, char **argv, const char *manifest_path) {
+int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
     /* Ensure glibc reserves enough static TLS surplus if librustc_driver.so is ever
      * dlopen'd (either on cold run or lazily on a warm-run cache miss). */
-    if (!getenv("RUSTC_JVM_TLS_REEXEC")) {
+    if (!getenv("RUSTC_LAZY_JIT_TLS_REEXEC")) {
         const char *old_tunables = getenv("GLIBC_TUNABLES");
         if (!old_tunables || !strstr(old_tunables, "optional_static_tls")) {
-            setenv("RUSTC_JVM_TLS_REEXEC", "1", 1);
+            setenv("RUSTC_LAZY_JIT_TLS_REEXEC", "1", 1);
             if (old_tunables && old_tunables[0]) {
                 char buf[512];
                 snprintf(buf, sizeof(buf), "%s:glibc.rtld.optional_static_tls=0x100000",
@@ -554,14 +554,14 @@ int __rustc_jvm_entry(int argc, char **argv, const char *manifest_path) {
     }
 
     if (!driver_path || !driver_path[0]) {
-        fprintf(stderr, "[rustc-jvm] missing driver_so in manifest %s\n", manifest_path);
+        fprintf(stderr, "[rustc-jit] missing driver_so in manifest %s\n", manifest_path);
         free(owned_driver);
         free(owned_rt);
         return 101;
     }
 
     /* Ultra-Fast Warm Path: dlopen(<exe>.jit.so) directly with ZERO libLLVM.so / LLJIT! */
-    const char *no_cache = getenv("RUSTC_FAST_JVM_NO_CACHE");
+    const char *no_cache = getenv("RUSTC_FAST_LAZY_JIT_NO_CACHE");
     char cache_path[PATH_MAX];
     int has_cache_path = get_cache_path(cache_path, sizeof(cache_path));
     if ((!no_cache || no_cache[0] != '1') && has_cache_path) {
@@ -576,18 +576,18 @@ int __rustc_jvm_entry(int argc, char **argv, const char *manifest_path) {
 
     preload_libllvm_global(driver_path);
 
-    /* Fallback Warm Path: if valid <exe>.jit.cache exists, run via librustc_fast_jvm_rt.so
+    /* Fallback Warm Path: if valid <exe>.jit.cache exists, run via librustc_fast_lazy_jit_rt.so
      * WITHOUT loading librustc_driver.so at all! */
     if ((!no_cache || no_cache[0] != '1') && owned_rt && owned_rt[0] && has_cache_path) {
         struct stat cst;
         if (stat(cache_path, &cst) == 0 && cst.st_size > 32) {
             void *rt_handle = dlopen(owned_rt, RTLD_LAZY | RTLD_LOCAL);
             if (rt_handle) {
-                RustcJvmRunCachedFn run_cached =
-                    (RustcJvmRunCachedFn)dlsym(rt_handle, "rustc_jvm_rt_run_cached");
+                RustcLazyJitRunCachedFn run_cached =
+                    (RustcLazyJitRunCachedFn)dlsym(rt_handle, "rustc_lazy_jit_rt_run_cached");
                 if (run_cached) {
                     int rc = run_cached(cache_path, manifest_path, driver_path, argc, argv,
-                                        __rustc_jvm_host_dlsym);
+                                        __rustc_lazy_jit_host_dlsym);
                     if (rc != -2) {
                         free(owned_driver);
                         free(owned_rt);
@@ -603,8 +603,8 @@ int __rustc_jvm_entry(int argc, char **argv, const char *manifest_path) {
     void *handle = dlopen(driver_path, RTLD_LAZY | RTLD_LOCAL);
     if (!handle) {
         const char *err = dlerror();
-        if (err && strstr(err, "static TLS") && !getenv("RUSTC_JVM_TLS_REEXEC")) {
-            setenv("RUSTC_JVM_TLS_REEXEC", "1", 1);
+        if (err && strstr(err, "static TLS") && !getenv("RUSTC_LAZY_JIT_TLS_REEXEC")) {
+            setenv("RUSTC_LAZY_JIT_TLS_REEXEC", "1", 1);
             const char *old_tunables = getenv("GLIBC_TUNABLES");
             if (old_tunables && old_tunables[0]) {
                 char buf[512];
@@ -616,29 +616,29 @@ int __rustc_jvm_entry(int argc, char **argv, const char *manifest_path) {
             }
             execv("/proc/self/exe", argv);
         }
-        fprintf(stderr, "[rustc-jvm] dlopen(%s) failed: %s\n", driver_path, err ? err : "unknown");
+        fprintf(stderr, "[rustc-jit] dlopen(%s) failed: %s\n", driver_path, err ? err : "unknown");
         free(owned_driver);
         free(owned_rt);
         return 101;
     }
 
-    RustcJvmRunMainFn run_main =
-        (RustcJvmRunMainFn)dlsym(handle, "rustc_fast_jvm_run_main");
+    RustcLazyJitRunMainFn run_main =
+        (RustcLazyJitRunMainFn)dlsym(handle, "rustc_fast_lazy_jit_run_main");
     if (!run_main) {
-        fprintf(stderr, "[rustc-jvm] dlsym(rustc_fast_jvm_run_main) failed: %s\n", dlerror());
+        fprintf(stderr, "[rustc-jit] dlsym(rustc_fast_lazy_jit_run_main) failed: %s\n", dlerror());
         free(owned_driver);
         free(owned_rt);
         return 101;
     }
 
-    int rc = run_main(manifest_path, argc, argv, __rustc_jvm_host_dlsym);
+    int rc = run_main(manifest_path, argc, argv, __rustc_lazy_jit_host_dlsym);
     free(owned_driver);
     free(owned_rt);
     return rc;
 }
 
-extern const char __rustc_jvm_manifest_path[];
+extern const char __rustc_lazy_jit_manifest_path[];
 
 int main(int argc, char **argv) {
-    return __rustc_jvm_entry(argc, argv, __rustc_jvm_manifest_path);
+    return __rustc_lazy_jit_entry(argc, argv, __rustc_lazy_jit_manifest_path);
 }

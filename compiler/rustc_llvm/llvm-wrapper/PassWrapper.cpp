@@ -505,6 +505,39 @@ struct LLVMRustTpdeOptions {
   LLVMGetPassPluginInfo plugin;
 };
 
+static bool canUseTpdeForModule(const llvm::Module &M) {
+  if (M.getModuleFlag("kcfi") || M.getModuleFlag("CFI Canonical Jump Tables")) {
+    return false;
+  }
+  const llvm::DataLayout &DL = M.getDataLayout();
+  for (const llvm::Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    if (F.hasFnAttribute(llvm::Attribute::StackProtect) ||
+        F.hasFnAttribute(llvm::Attribute::StackProtectStrong) ||
+        F.hasFnAttribute(llvm::Attribute::StackProtectReq)) {
+      return false;
+    }
+    if (F.hasFnAttribute("probe-stack")) {
+      uint64_t TotalAlloca = 0;
+      for (const llvm::BasicBlock &BB : F) {
+        for (const llvm::Instruction &I : BB) {
+          if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+            if (auto Sz = AI->getAllocationSize(DL)) {
+              if (!Sz->isScalable()) {
+                TotalAlloca += Sz->getFixedValue();
+                if (TotalAlloca >= 4096)
+                  return false;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 extern "C" LLVMRustResult LLVMRustWriteOutputFile(
     LLVMTargetMachineRef Target, LLVMModuleRef M, const char *Path,
     const char *DwoPath, LLVMRustFileType RustFileType, bool VerifyIR,
@@ -538,7 +571,9 @@ extern "C" LLVMRustResult LLVMRustWriteOutputFile(
       BDwoOS = std::make_unique<llvm::buffer_ostream>(*DwoOS);
   }
 
-  if (TpdeOptions.mode != LLVMRustTpdeMode::None) {
+  if (TpdeOptions.mode != LLVMRustTpdeMode::None &&
+      (TpdeOptions.mode == LLVMRustTpdeMode::Only ||
+       canUseTpdeForModule(*unwrap(M)))) {
     assert(
         TpdeOptions.plugin &&
         "rustc_codegen_llvm must set TpdeOptions.plugin if using -Zllvm-tpde");
@@ -607,7 +642,9 @@ extern "C" LLVMRustResult LLVMRustCompileModuleToBuffer(
   auto FileType = CodeGenFileType::ObjectFile;
 
   bool CompiledWithTpde = false;
-  if (TpdeOptions.mode != LLVMRustTpdeMode::None && TpdeOptions.plugin) {
+  if (TpdeOptions.mode != LLVMRustTpdeMode::None && TpdeOptions.plugin &&
+      (TpdeOptions.mode == LLVMRustTpdeMode::Only ||
+       canUseTpdeForModule(*unwrap(M)))) {
     llvm::PassPluginLibraryInfo plugin = TpdeOptions.plugin();
 #if LLVM_VERSION_GE(24, 0)
     if (plugin.PreCodeGenCallback(*unwrap(Target), *unwrap(M), ObjOS,

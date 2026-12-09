@@ -130,7 +130,7 @@ pub(crate) fn compile_codegen_unit(
 
             // If this codegen unit contains the main function, also create the
             // wrapper here
-            if cx.sess().opts.fast_jvm()
+            if cx.sess().opts.fast_lazy_jit()
                 && cx.tcx.crate_types().contains(&rustc_structures::CrateType::Executable)
                 && cx.codegen_unit.is_primary()
             {
@@ -149,7 +149,7 @@ pub(crate) fn compile_codegen_unit(
                 let manifest_str = format!("{}.jit.json\0", abs_out.display());
                 let bytes = manifest_str.as_bytes();
                 let llty = cx.type_array(cx.type_i8(), bytes.len() as u64);
-                let gv = cx.declare_global("__rustc_jvm_manifest_path", llty);
+                let gv = cx.declare_global("__rustc_lazy_jit_manifest_path", llty);
                 let init = cx.const_bytes(bytes);
                 llvm::set_initializer(gv, init);
                 llvm::set_global_constant(gv, true);

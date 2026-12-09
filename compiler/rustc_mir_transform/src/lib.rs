@@ -578,7 +578,7 @@ fn mir_drops_elaborated_and_const_checked(tcx: TyCtxt<'_>, def: LocalDefId) -> &
     let is_fn_like = tcx.def_kind(def).is_fn_like();
     if is_fn_like {
         // Do not compute the mir call graph without said call graph actually being used.
-        let need_inline = !tcx.sess.opts.fast_jvm()
+        let need_inline = !tcx.sess.opts.fast_lazy_jit()
             && pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def.to_def_id()));
         if need_inline || inline::ForceInline::should_run_pass_for_callee(tcx, def.to_def_id()) {
             tcx.ensure_done().mir_inliner_callees(ty::InstanceKind::Item(def.to_def_id()));
@@ -734,7 +734,7 @@ fn run_runtime_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
 }
 
 pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-    if tcx.sess.opts.fast_jvm()
+    if tcx.sess.opts.fast_lazy_jit()
         && !tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
     {
         body.var_debug_info.clear();
@@ -901,7 +901,7 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
     // Before doing anything, remember which items are being mentioned so that the set of items
     // visited does not depend on the optimization level.
     // We do not use `run_passes` for this as that might skip the pass if `injection_phase` is set.
-    if !tcx.sess.opts.fast_jvm() {
+    if !tcx.sess.opts.fast_lazy_jit() {
         mentioned_items::MentionedItems.run_pass(tcx, &mut body);
     }
 

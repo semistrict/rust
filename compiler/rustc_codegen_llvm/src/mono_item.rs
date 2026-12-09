@@ -253,7 +253,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
     }
 
     fn should_assume_dso_local(&self, llval: llvm::Value<'ll>, is_declaration: bool) -> bool {
-        if crate::jvm_jit::is_jvm_jit_active() && is_declaration {
+        if crate::lazy_jit::is_lazy_jit_active() && is_declaration {
             return false;
         }
         let linkage = llvm::get_linkage(llval);
