@@ -163,7 +163,98 @@ CSYM(rustc_lazy_jit_lazy_trampoline_common):
 
     br x16
     .cfi_endproc
-#ifndef __APPLE__
+
+#ifdef __APPLE__
+/*
+ * Darwin AArch64 TLV calling convention (LLVM CSR_Darwin_AArch64_TLS):
+ *   x0 holds MachOTlvDesc*; return value in x0 is the thread-local address.
+ *   Callers assume ALL registers survive except x0, x16, x17, and x30 (LR) —
+ *   including x1..x15, x19..x28, x29, and all 128-bit SIMD/FP q0..q31.
+ *   x19..x28 are AAPCS64 callee-saved; we save/restore x1..x15, nzcv, x29/x30,
+ *   and q0..q31 around the C helper `_rustc_lazy_jit_macho_tlv_thunk_impl`.
+ *
+ * Frame layout (656 bytes, 16-byte aligned):
+ *   [sp,   #0..#15]   x29, x30
+ *   [sp,  #16..#143]  x1..x15, saved nzcv (via x16)
+ *   [sp, #144..#655]  q0..q31
+ */
+    .globl _rustc_lazy_jit_macho_tlv_thunk
+    .p2align 4
+_rustc_lazy_jit_macho_tlv_thunk:
+    .cfi_startproc
+    sub sp, sp, #656
+    .cfi_def_cfa_offset 656
+
+    stp x29, x30, [sp, #0]
+    .cfi_offset x29, -656
+    .cfi_offset x30, -648
+    mov x29, sp
+
+    mrs x16, nzcv
+    stp x1,  x2,  [sp, #16]
+    stp x3,  x4,  [sp, #32]
+    stp x5,  x6,  [sp, #48]
+    stp x7,  x8,  [sp, #64]
+    stp x9,  x10, [sp, #80]
+    stp x11, x12, [sp, #96]
+    stp x13, x14, [sp, #112]
+    stp x15, x16, [sp, #128]
+
+    stp q0,  q1,  [sp, #144]
+    stp q2,  q3,  [sp, #176]
+    stp q4,  q5,  [sp, #208]
+    stp q6,  q7,  [sp, #240]
+    stp q8,  q9,  [sp, #272]
+    stp q10, q11, [sp, #304]
+    stp q12, q13, [sp, #336]
+    stp q14, q15, [sp, #368]
+    stp q16, q17, [sp, #400]
+    stp q18, q19, [sp, #432]
+    stp q20, q21, [sp, #464]
+    stp q22, q23, [sp, #496]
+    stp q24, q25, [sp, #528]
+    stp q26, q27, [sp, #560]
+    stp q28, q29, [sp, #592]
+    stp q30, q31, [sp, #624]
+
+    bl _rustc_lazy_jit_macho_tlv_thunk_impl
+
+    ldp q30, q31, [sp, #624]
+    ldp q28, q29, [sp, #592]
+    ldp q26, q27, [sp, #560]
+    ldp q24, q25, [sp, #528]
+    ldp q22, q23, [sp, #496]
+    ldp q20, q21, [sp, #464]
+    ldp q18, q19, [sp, #432]
+    ldp q16, q17, [sp, #400]
+    ldp q14, q15, [sp, #368]
+    ldp q12, q13, [sp, #336]
+    ldp q10, q11, [sp, #304]
+    ldp q8,  q9,  [sp, #272]
+    ldp q6,  q7,  [sp, #240]
+    ldp q4,  q5,  [sp, #208]
+    ldp q2,  q3,  [sp, #176]
+    ldp q0,  q1,  [sp, #144]
+
+    ldp x15, x16, [sp, #128]
+    ldp x13, x14, [sp, #112]
+    ldp x11, x12, [sp, #96]
+    ldp x9,  x10, [sp, #80]
+    ldp x7,  x8,  [sp, #64]
+    ldp x5,  x6,  [sp, #48]
+    ldp x3,  x4,  [sp, #32]
+    ldp x1,  x2,  [sp, #16]
+    msr nzcv, x16
+
+    ldp x29, x30, [sp, #0]
+    add sp, sp, #656
+    .cfi_def_cfa_offset 0
+    .cfi_restore x29
+    .cfi_restore x30
+
+    ret
+    .cfi_endproc
+#else
     .size rustc_lazy_jit_lazy_trampoline_common, .-rustc_lazy_jit_lazy_trampoline_common
     .section .note.GNU-stack,"",@progbits
 #endif

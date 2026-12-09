@@ -110,7 +110,15 @@ static char g_saved_rt_path[PATH_MAX] = {0};
 
 #ifdef __APPLE__
 static void macos_shutdown_active_atexit(void) {
+    static volatile int in_exit = 0;
+    if (__atomic_exchange_n(&in_exit, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
     __atomic_store_n(&g_so_exiting, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_so_miss_inflight, __ATOMIC_ACQUIRE) > 0) {
+        fflush(NULL);
+        _exit(0);
+    }
     if (g_saved_rt_path[0]) {
         void *rt_h = dlopen(g_saved_rt_path, RTLD_LAZY | RTLD_NOLOAD);
         if (rt_h) {
@@ -121,6 +129,13 @@ static void macos_shutdown_active_atexit(void) {
             }
         }
     }
+}
+
+/* Re-register macos_shutdown_active_atexit AFTER dlopen()ing libLLVM, librustc_driver,
+ * librustc_fast_lazy_jit_rt, or librustc_fast_jit_engine so LIFO atexit order runs our
+ * shutdown hook BEFORE any lazily-registered LLVM/C++ static destructors. */
+void __rustc_lazy_jit_macos_arm_atexit(void) {
+    atexit(macos_shutdown_active_atexit);
 }
 #else
 /* Intercept exit() so binaries calling std::process::exit() (e.g. comrak)
@@ -181,6 +196,9 @@ void *__rustc_lazy_jit_so_on_lazy_miss(uint64_t idx) {
         preload_libllvm_global(g_so_driver_path);
         void *rt_h = g_so_rt_path ? dlopen(g_so_rt_path, RTLD_LAZY | RTLD_LOCAL) : NULL;
         if (rt_h) {
+#ifdef __APPLE__
+            __rustc_lazy_jit_macos_arm_atexit();
+#endif
             g_so_resolve_miss_fn =
                 (RustcLazyJitResolveSoMissFn)dlsym(rt_h, "rustc_lazy_jit_rt_resolve_so_miss");
         }
@@ -781,9 +799,6 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
                 owned_rt = extract_json_string(buf, "rt_so");
                 if (owned_rt && owned_rt[0]) {
                     snprintf(g_saved_rt_path, sizeof(g_saved_rt_path), "%s", owned_rt);
-#ifdef __APPLE__
-                    atexit(macos_shutdown_active_atexit);
-#endif
                 }
                 free(buf);
             }
@@ -821,6 +836,9 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
         if (stat(cache_path, &cst) == 0 && cst.st_size > 32) {
             void *rt_handle = dlopen(owned_rt, RTLD_LAZY | RTLD_LOCAL);
             if (rt_handle) {
+#ifdef __APPLE__
+                __rustc_lazy_jit_macos_arm_atexit();
+#endif
                 RustcLazyJitRunCachedFn run_cached =
                     (RustcLazyJitRunCachedFn)dlsym(rt_handle, "rustc_lazy_jit_rt_run_cached");
                 if (run_cached) {
@@ -861,6 +879,9 @@ int __rustc_lazy_jit_entry(int argc, char **argv, const char *manifest_path) {
         free(owned_rt);
         return 101;
     }
+#ifdef __APPLE__
+    __rustc_lazy_jit_macos_arm_atexit();
+#endif
 
     RustcLazyJitRunMainFn run_main =
         (RustcLazyJitRunMainFn)dlsym(handle, "rustc_fast_lazy_jit_run_main");

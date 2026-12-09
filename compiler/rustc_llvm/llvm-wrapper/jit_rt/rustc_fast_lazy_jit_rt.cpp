@@ -568,10 +568,27 @@ struct MachOTlvDesc {
     const void *TemplateAddr;
 };
 
-extern "C" void *rustc_lazy_jit_macho_tlv_thunk(MachOTlvDesc *Desc) {
+/* Assembly wrapper in rustc_fast_lazy_jit_stub.S preserving Darwin TLV ABI
+ * registers (x1..x15, nzcv, q0..q31) around rustc_lazy_jit_macho_tlv_thunk_impl. */
+extern "C" void *rustc_lazy_jit_macho_tlv_thunk(MachOTlvDesc *Desc);
+
+extern "C" void *rustc_lazy_jit_macho_tlv_thunk_impl(MachOTlvDesc *Desc) {
     if (!Desc) return nullptr;
     LazyJitTlsDesc Compat{Desc->SlotId, Desc->TemplateAddr};
     return rustc_lazy_jit_tls_get_addr(&Compat);
+}
+
+static void macos_arm_launcher_atexit() {
+    using ArmFn = void (*)(void);
+    if (auto Arm = reinterpret_cast<ArmFn>(dlsym(RTLD_DEFAULT, "__rustc_lazy_jit_macos_arm_atexit"))) {
+        Arm();
+    } else {
+        atexit([]() {
+            if (RustcLazyJitRt *Active = g_active_rt) {
+                rustc_lazy_jit_rt_destroy(Active);
+            }
+        });
+    }
 }
 #endif
 
@@ -966,11 +983,15 @@ static bool ensure_osr_engine_loaded(RustcLazyJitRt *Rt) {
      * BEFORE glibc destroys LLVM's static state (fixes std::process::exit() callers!). */
     static std::once_flag PostOsrAtExit;
     std::call_once(PostOsrAtExit, []() {
+#ifdef __APPLE__
+        macos_arm_launcher_atexit();
+#else
         atexit([]() {
             if (RustcLazyJitRt *Active = g_active_rt) {
                 rustc_lazy_jit_rt_destroy(Active);
             }
         });
+#endif
     });
     return true;
 }
@@ -1577,6 +1598,9 @@ static bool ensure_lazy_compiler_attached(RustcLazyJitRt *Rt) {
                 Rt->Attach.CV.notify_all();
                 return;
             }
+#ifdef __APPLE__
+            macos_arm_launcher_atexit();
+#endif
             auto AttachFn = reinterpret_cast<RustcLazyJitAttachCompilerFn>(
                 dlsym(H, "rustc_fast_lazy_jit_attach_compiler"));
             if (!AttachFn) {
@@ -1752,11 +1776,15 @@ extern "C" RustcLazyJitRt *rustc_lazy_jit_rt_create(RustcLazyJitResolveStubCb Re
     g_active_rt = Rt;
     static std::once_flag AtExitOnce;
     std::call_once(AtExitOnce, []() {
+#ifdef __APPLE__
+        macos_arm_launcher_atexit();
+#else
         atexit([]() {
             if (RustcLazyJitRt *Active = g_active_rt) {
                 rustc_lazy_jit_rt_destroy(Active);
             }
         });
+#endif
     });
     return Rt;
 }
