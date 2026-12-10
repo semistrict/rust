@@ -172,11 +172,13 @@ static void prepareJitOsrImpl(LLVMModuleRef ModRef,
     std::string Prefix(PrefixBuf);
 
     uint32_t LocalIdx = 0;
+    bool IsMachO = Triple(M.getTargetTriple()).isOSBinFormatMachO();
+    auto LocalVis = IsMachO ? GlobalValue::DefaultVisibility : GlobalValue::HiddenVisibility;
     for (GlobalVariable &GV : M.globals()) {
         if (GV.hasLocalLinkage() && !GV.isThreadLocal() && !GV.getName().starts_with("llvm.")) {
             GV.setName(Prefix + "g" + std::to_string(LocalIdx++));
             GV.setLinkage(GlobalValue::ExternalLinkage);
-            GV.setVisibility(GlobalValue::HiddenVisibility);
+            GV.setVisibility(LocalVis);
         }
     }
     for (Function &F : M) {
@@ -184,14 +186,14 @@ static void prepareJitOsrImpl(LLVMModuleRef ModRef,
             !F.getName().starts_with("llvm.")) {
             F.setName(Prefix + "f" + std::to_string(LocalIdx++));
             F.setLinkage(GlobalValue::ExternalLinkage);
-            F.setVisibility(GlobalValue::HiddenVisibility);
+            F.setVisibility(LocalVis);
         }
     }
     for (GlobalAlias &GA : M.aliases()) {
         if (GA.hasLocalLinkage()) {
             GA.setName(Prefix + "a" + std::to_string(LocalIdx++));
             GA.setLinkage(GlobalValue::ExternalLinkage);
-            GA.setVisibility(GlobalValue::HiddenVisibility);
+            GA.setVisibility(LocalVis);
         }
     }
 
@@ -424,7 +426,9 @@ static void prepareJitOsrImpl(LLVMModuleRef ModRef,
     auto *ModDescGV = new GlobalVariable(
         M, ModDescTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
         ModDescInit, Prefix + "mod_desc");
-    ModDescGV->setSection("rustc_jit_mods");
+    ModDescGV->setSection(Triple(M.getTargetTriple()).isOSBinFormatMachO()
+                              ? "__DATA,rustc_jit_mods"
+                              : "rustc_jit_mods");
     ModDescGV->setAlignment(Align(8));
     appendToUsed(M, {ModDescGV});
 
@@ -467,7 +471,7 @@ static void prepareJitOsrImpl(LLVMModuleRef ModRef,
         auto *OsrDescGV = new GlobalVariable(
             M, OsrDescTy, /*isConstant=*/false, GlobalValue::ExternalLinkage,
             OsrDescInit, OsrDescName);
-        OsrDescGV->setVisibility(GlobalValue::HiddenVisibility);
+        OsrDescGV->setVisibility(LocalVis);
         OsrDescGV->setAlignment(Align(8));
 
         BasicBlock *HBody =

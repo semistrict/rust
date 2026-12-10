@@ -1091,6 +1091,18 @@ fn static_visibility<'tcx>(
             }
         }
 
+        if tcx.sess.opts.fast_lazy_jit() {
+            // Any non-TLS static emitted AOT into a lazy-JIT executable (e.g. referenced
+            // by a `#[global_allocator]`) must stay exported so `dlsym` resolves JIT
+            // references to the same storage rather than creating a duplicate copy.
+            let is_tls = tcx.def_kind(def_id).has_codegen_attrs()
+                && tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+            if !is_tls {
+                *can_be_internalized = false;
+                return Visibility::Default;
+            }
+        }
+
         Visibility::Hidden
     }
 }

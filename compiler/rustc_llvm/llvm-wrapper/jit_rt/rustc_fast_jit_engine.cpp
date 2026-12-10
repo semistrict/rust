@@ -119,6 +119,11 @@ public:
         SymbolMap Added;
         for (const auto &KV : LookupSet) {
             StringRef Name = *KV.first;
+#ifdef __APPLE__
+            if (Name.size() > 1 && Name[0] == '_') {
+                Name = Name.drop_front(1);
+            }
+#endif
             uint64_t FoundAddr = 0;
             {
                 std::lock_guard<std::mutex> Lock(E.SymMu);
@@ -298,7 +303,8 @@ static bool hasCompatibleTargetFeatures(const EngineState &E,
     for (StringRef CF : CalleeFeats) {
         if (!CF.starts_with("+"))
             continue;
-        if (CF == "+sse" || CF == "+sse2" || CF == "+x87" || CF == "+fxsr" || CF == "+mmx")
+        if (CF == "+sse" || CF == "+sse2" || CF == "+x87" || CF == "+fxsr" || CF == "+mmx" ||
+            CF == "+neon" || CF == "+fp-armv8")
             continue;
         bool Found = false;
         for (StringRef RF : CallerFeats) {
@@ -343,7 +349,7 @@ static void propagateHostTargetFeatures(const EngineState &E,
                     continue;
                 StringRef Name = P.drop_front(1);
                 if (P == "+sse" || P == "+sse2" || P == "+x87" || P == "+fxsr" || P == "+mmx" ||
-                    E.HostCPUFeatures.lookup(Name)) {
+                    P == "+neon" || P == "+fp-armv8" || E.HostCPUFeatures.lookup(Name)) {
                     Seen.insert(P.str());
                     OrderedFeats.push_back(P.str());
                     AnyAddedToRoot = true;
@@ -717,7 +723,9 @@ static void *compileFnInternal(EngineState &E, RustcJitFnDesc *Desc) {
                 importCrossCguCallees(E, *Ctx, *M, F, Desc->mod);
                 /* Also export original FnName as a strong alias to EntryName so linking
                  * Tier-1 -O2 objects over weakened Tier-0 into <exe>.jit.so directly
-                 * replaces Tier-0 with zero prologue overhead! */
+                 * replaces Tier-0 with zero prologue overhead (on Mach-O, stubs.S emits
+                 * a strong direct branch thunk to avoid ld64 alias-atom issues). */
+#ifndef __APPLE__
                 if (GlobalValue *Existing = M->getNamedValue(FnName)) {
                     if (auto *DeclF = dyn_cast<Function>(Existing)) {
                         if (DeclF->isDeclaration() && DeclF->getFunctionType() == F->getFunctionType()) {
@@ -730,6 +738,7 @@ static void *compileFnInternal(EngineState &E, RustcJitFnDesc *Desc) {
                     GlobalAlias::create(F->getValueType(), 0, GlobalValue::ExternalLinkage,
                                         FnName, F, M.get());
                 }
+#endif
                 Result = optimizeAndCompile(E, std::move(Ctx), std::move(M), EntryName,
                                             /*IsOsr=*/false, FnName, 0);
             }
@@ -1058,8 +1067,8 @@ static void onProcessExit() {
                 "fn_compiles=%llu (fail=%llu) osr_compiles=%llu (fail=%llu) "
                 "osr_entries=%llu | jit_compile=%.2fms\n",
                 g_engine->NumModules,
-                g_engine->SymMap.size(),
-                g_engine->DefFnMap.size(),
+                static_cast<size_t>(g_engine->SymMap.size()),
+                static_cast<size_t>(g_engine->DefFnMap.size()),
                 g_engine->InitUs / 1000.0,
                 static_cast<unsigned long long>(g_engine->FnCompiles.load()),
                 static_cast<unsigned long long>(g_engine->FnCompileFails.load()),

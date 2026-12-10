@@ -888,7 +888,7 @@ pub(crate) fn run_lazy_jit_main<'tcx>(
     if std::env::var("RUSTC_FAST_LAZY_JIT_NO_CACHE").as_deref() != Ok("1") {
         let cache_path = std::env::var("RUSTC_FAST_LAZY_JIT_CACHE").ok().filter(|s| !s.is_empty()).or_else(
             || {
-                std::fs::read_link("/proc/self/exe")
+                std::env::current_exe()
                     .ok()
                     .map(|p| format!("{}.jit.cache", p.display()))
             },

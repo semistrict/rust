@@ -8,11 +8,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef __APPLE__
+extern const RustcJitModuleDesc __start_rustc_jit_mods[] __asm("section$start$__DATA$rustc_jit_mods");
+extern const RustcJitModuleDesc __stop_rustc_jit_mods[] __asm("section$end$__DATA$rustc_jit_mods");
+#else
 extern const RustcJitModuleDesc __start_rustc_jit_mods[] __attribute__((weak));
 extern const RustcJitModuleDesc __stop_rustc_jit_mods[] __attribute__((weak));
+#endif
 
 #ifndef RUSTC_FAST_JIT_ENGINE_DEFAULT_PATH
+#ifdef __APPLE__
+#define RUSTC_FAST_JIT_ENGINE_DEFAULT_PATH "librustc_fast_jit_engine.dylib"
+#else
 #define RUSTC_FAST_JIT_ENGINE_DEFAULT_PATH "librustc_fast_jit_engine.so"
+#endif
 #endif
 
 #define PENDING_CAP 256

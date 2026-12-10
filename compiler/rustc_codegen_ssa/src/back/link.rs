@@ -3114,29 +3114,35 @@ fn linker_with_args(
     );
 
     if sess.opts.fast_jit()
-        && sess.target.binary_format == BinaryFormat::Elf
+        && matches!(sess.target.binary_format, BinaryFormat::Elf | BinaryFormat::MachO)
         && matches!(crate_type, CrateType::Executable | CrateType::Dylib | CrateType::Cdylib)
     {
         let shim_obj = sess.target_tlib_path.dir.join("rustc_fast_jit_shim.o");
         if shim_obj.exists() {
             cmd.add_object(&shim_obj);
-            cmd.link_dylib_by_name("dl", false, true);
-            cmd.link_dylib_by_name("pthread", false, true);
+            if sess.target.binary_format == BinaryFormat::Elf {
+                cmd.link_dylib_by_name("dl", false, true);
+                cmd.link_dylib_by_name("pthread", false, true);
+            }
         }
     }
 
     if sess.opts.fast_lazy_jit()
-        && sess.target.binary_format == BinaryFormat::Elf
+        && matches!(sess.target.binary_format, BinaryFormat::Elf | BinaryFormat::MachO)
         && crate_type == CrateType::Executable
     {
         let launcher_obj = sess.target_tlib_path.dir.join("rustc_fast_lazy_jit_launcher.o");
         if launcher_obj.exists() {
             cmd.add_object(&launcher_obj);
-            cmd.link_arg("--export-dynamic");
-            cmd.link_arg("--no-gc-sections");
-            cmd.link_arg("--allow-multiple-definition");
-            cmd.link_dylib_by_name("dl", false, true);
-            cmd.link_dylib_by_name("pthread", false, true);
+            if sess.target.binary_format == BinaryFormat::MachO {
+                cmd.link_arg("-export_dynamic");
+            } else {
+                cmd.link_arg("--export-dynamic");
+                cmd.link_arg("--no-gc-sections");
+                cmd.link_arg("--allow-multiple-definition");
+                cmd.link_dylib_by_name("dl", false, true);
+                cmd.link_dylib_by_name("pthread", false, true);
+            }
             write_lazy_jit_manifest(sess, out_filename);
         }
     }
@@ -3555,6 +3561,7 @@ fn add_native_libs_from_crate(
             NativeLibKind::Dylib { as_needed } => {
                 if link_dynamic {
                     let as_needed = if sess.opts.fast_lazy_jit()
+                        && sess.target.binary_format == BinaryFormat::Elf
                         && (crate_info.crate_types.contains(&CrateType::Executable)
                             || crate_info.crate_types.contains(&CrateType::Dylib))
                     {
@@ -3576,7 +3583,7 @@ fn add_native_libs_from_crate(
                         cmd.link_staticlib_by_name(name, verbatim, fast_lazy_jit_exe);
                     }
                 } else if link_dynamic {
-                    if fast_lazy_jit_exe {
+                    if fast_lazy_jit_exe && sess.target.binary_format == BinaryFormat::Elf {
                         cmd.link_arg("--whole-archive");
                         cmd.link_dylib_by_name(name, verbatim, false);
                         cmd.link_arg("--no-whole-archive");
@@ -3908,7 +3915,9 @@ fn add_static_crate(
 
 // Same thing as above, but for dynamic crates instead of static crates.
 fn add_dynamic_crate(cmd: &mut dyn Linker, sess: &Session, cratepath: &Path) {
-    cmd.link_dylib_by_path(&rehome_lib_path(sess, cratepath), !sess.opts.fast_lazy_jit());
+    let as_needed =
+        !(sess.opts.fast_lazy_jit() && sess.target.binary_format == BinaryFormat::Elf);
+    cmd.link_dylib_by_path(&rehome_lib_path(sess, cratepath), as_needed);
 }
 
 fn relevant_lib(sess: &Session, lib: &NativeLib) -> bool {
@@ -4361,20 +4370,21 @@ fn write_lazy_jit_manifest(sess: &Session, out_filename: &Path) {
     };
     let manifest_path = PathBuf::from(format!("{}.jit.json", abs_out.display()));
 
-    // Find librustc_driver-*.so under <sysroot>/lib
+    // Find librustc_driver-*.{so,dylib} under <sysroot>/lib
+    let dll_ext = if sess.target.binary_format == BinaryFormat::MachO { ".dylib" } else { ".so" };
     let mut driver_so = String::new();
     let lib_dir = sess.opts.sysroot.path().join("lib");
     if let Ok(entries) = fs::read_dir(&lib_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with("librustc_driver-") && s.ends_with(".so") {
+            if s.starts_with("librustc_driver-") && s.ends_with(dll_ext) {
                 driver_so = entry.path().display().to_string();
                 break;
             }
         }
     }
-    let rt_so = sess.target_tlib_path.dir.join("librustc_fast_lazy_jit_rt.so");
+    let rt_so = sess.target_tlib_path.dir.join(format!("librustc_fast_lazy_jit_rt{dll_ext}"));
     let cwd = std::env::current_dir().unwrap_or_default();
 
     let mut args: Vec<String> = Vec::new();
