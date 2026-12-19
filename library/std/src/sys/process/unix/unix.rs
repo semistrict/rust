@@ -857,7 +857,8 @@ impl Command {
         unsafe {
             let child_pid = libc::getpid();
             // pidfd_open sets CLOEXEC by default
-            let pidfd = libc::syscall(libc::SYS_pidfd_open, child_pid, 0);
+            let pidfd =
+                libc::syscall(libc::SYS_pidfd_open, child_pid as libc::c_long, 0 as libc::c_long);
 
             let fds: [c_int; 1] = [pidfd as RawFd];
 

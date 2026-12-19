@@ -18,7 +18,9 @@ impl PidFd {
     #[cfg(any(test, target_env = "gnu", target_env = "musl"))]
     pub fn current_process() -> io::Result<PidFd> {
         let pid = crate::process::id();
-        let pidfd = cvt(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) })?;
+        let pidfd = cvt(unsafe {
+            libc::syscall(libc::SYS_pidfd_open, pid as libc::c_ulong, 0 as libc::c_long)
+        })?;
         Ok(unsafe { PidFd::from_raw_fd(pidfd as RawFd) })
     }
 
@@ -86,10 +88,10 @@ impl PidFd {
         cvt(unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
+                self.0.as_raw_fd() as libc::c_long,
+                signal as libc::c_long,
                 crate::ptr::null::<()>(),
-                0,
+                0 as libc::c_long,
             )
         })
         .map(drop)
@@ -101,10 +103,10 @@ impl PidFd {
         cvt(unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
+                self.0.as_raw_fd() as libc::c_long,
+                signal as libc::c_long,
                 crate::ptr::null::<()>(),
-                libc::PIDFD_SIGNAL_PROCESS_GROUP,
+                libc::PIDFD_SIGNAL_PROCESS_GROUP as libc::c_long,
             )
         })
         .map(drop)

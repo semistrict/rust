@@ -72,14 +72,16 @@ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>)
                 any(target_os = "linux", target_os = "android") => {
                     // Use FUTEX_WAIT_BITSET rather than FUTEX_WAIT to be able to give an
                     // absolute time rather than a relative time.
+                    // Widen integer arguments to `c_long`/`c_ulong` because variadic
+                    // `libc::syscall` reads each argument with `va_arg(ap, long)`.
                     libc::syscall(
                         SYS_futex,
                         futex as *const Atomic<u32> as *const u32,
-                        libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG,
-                        expected,
+                        (libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG) as libc::c_long,
+                        expected as libc::c_ulong,
                         timespec.as_ref().map_or(null(), |t| t as *const libc::timespec),
                         null::<u32>(), // This argument is unused for FUTEX_WAIT_BITSET.
-                        !0u32, // A full bitmask, to make it behave like a regular FUTEX_WAIT.
+                        !0u32 as libc::c_ulong, // A full bitmask, to make it behave like a regular FUTEX_WAIT.
                     )
                 }
                 _ => {
@@ -106,7 +108,7 @@ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>)
 pub fn futex_wake(futex: &Atomic<u32>) -> bool {
     let ptr = futex as *const Atomic<u32> as *const u32;
     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
-    unsafe { libc::syscall(SYS_futex, ptr, op, 1) > 0 }
+    unsafe { libc::syscall(SYS_futex, ptr, op as libc::c_long, 1 as libc::c_long) > 0 }
 }
 
 /// Wakes up all threads that are waiting on `futex_wait` on this futex.
@@ -115,7 +117,7 @@ pub fn futex_wake_all(futex: &Atomic<u32>) {
     let ptr = futex as *const Atomic<u32> as *const u32;
     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
     unsafe {
-        libc::syscall(SYS_futex, ptr, op, i32::MAX);
+        libc::syscall(SYS_futex, ptr, op as libc::c_long, i32::MAX as libc::c_long);
     }
 }
 
